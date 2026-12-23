@@ -1,0 +1,56 @@
+name: mirror-artifact
+on:
+  workflow_dispatch:
+    inputs:
+      src_repo:
+        description: "owner/repo holding the artifact"
+        required: true
+      artifact_id:
+        description: "artifact id"
+        required: true
+      tag:
+        description: "release tag to publish into this repo"
+        required: true
+permissions:
+  contents: write
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: disk before
+        run: df -h /
+      - name: download artifact
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p art
+          gh api "repos/${{ inputs.src_repo }}/actions/artifacts/${{ inputs.artifact_id }}/zip" > art/artifact.zip
+          ls -l art/artifact.zip
+          python3 - <<'EOF'
+          import zipfile
+          z = zipfile.ZipFile('art/artifact.zip')
+          for i in z.infolist():
+              print(f"{i.filename}\t{i.file_size}")
+          EOF
+      - name: split parts
+        run: |
+          set -euo pipefail
+          cd art
+          split -b 1900M -d -a 2 artifact.zip part_
+          sha256sum artifact.zip > artifact.zip.sha256
+          ls -l
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "${{ inputs.tag }}" -R "${{ github.repository }}" -t "artifact mirror ${{ inputs.tag }}" -n "Mirror of ${{ inputs.src_repo }} artifact ${{ inputs.artifact_id }}"
+          fi
+          gh release upload "${{ inputs.tag }}" art/part_* art/artifact.zip.sha256 -R "${{ github.repository }}" --clobber
+          gh release view "${{ inputs.tag }}" -R "${{ github.repository }}" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+      - name: disk after
+        if: always()
+        run: df -h /
