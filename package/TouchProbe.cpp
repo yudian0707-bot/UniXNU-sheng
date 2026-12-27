@@ -54,6 +54,8 @@ volatile int native_touch_last_x = -1, native_touch_last_y = -1;
 volatile uint32_t native_touch_seq;
 volatile uint32_t native_touch_count;
 volatile int native_touch_xs[NVT_SLOTS], native_touch_ys[NVT_SLOTS], native_touch_ids[NVT_SLOTS];
+// Optional rotation in degrees (0, 90, 180, 270) applied to published touch coordinates (kern.unixnu_touch_rotation).
+volatile uint32_t sheng_touch_rotation_deg;
 // Finished strokes as published (int-150, for edge gestures that did nothing in int-148/149): a ring of {start ms, duration ms, first x, first y,
 // last x, last y, frames} in published units (0.1 px, y already mirrored), and the extent every published contact reached {min x, max x,
 // min y, max y}. Read by kits/sheng BootLog.c.
@@ -387,19 +389,37 @@ void publish(unsigned count, const nvt_contact *c) {
     case TouchLidRelease: count = 0; break;
     case TouchLidPass: break;
     }
+    const uint32_t rot = __atomic_load_n(&sheng_touch_rotation_deg, __ATOMIC_ACQUIRE);
     int ids[NVT_SLOTS], xs[NVT_SLOTS], ys[NVT_SLOTS];
     for (unsigned i = 0; i < count && i < NVT_SLOTS; ++i) {
-        ids[i] = c[i].tracking_id; xs[i] = c[i].x; ys[i] = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
+        int ox = c[i].x;
+        int oy = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
+        if (oy >= 0 && rot != 0u) {
+            const int64_t maxX = (int64_t)(NVT_LONG_AXIS_MAX - 1);
+            const int64_t maxY = 20319;
+            int64_t px = ox < 0 ? 0 : (ox > maxX ? maxX : ox);
+            int64_t py = oy;
+            if (rot == 90u) {
+                ox = (int)(py * maxX / maxY);
+                oy = (int)((maxX - px) * maxY / maxX);
+            } else if (rot == 180u) {
+                ox = (int)(maxX - px);
+                oy = (int)(maxY - py);
+            } else if (rot == 270u) {
+                ox = (int)((maxY - py) * maxX / maxY);
+                oy = (int)(px * maxY / maxX);
+            }
+        }
+        ids[i] = c[i].tracking_id; xs[i] = ox; ys[i] = oy;
     }
     trackStrokes(count < NVT_SLOTS ? count : NVT_SLOTS, ids, xs, ys);
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
     for (unsigned i = 0; i < count && i < NVT_SLOTS; ++i) {
-        native_touch_xs[i] = c[i].x;
-        // Panel photograph (v94): X is correct and Y is mirrored, so publish Y from the other edge (axis maximum 20320).
-        native_touch_ys[i] = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
-        native_touch_ids[i] = c[i].tracking_id;
+        native_touch_xs[i] = xs[i];
+        native_touch_ys[i] = ys[i];
+        native_touch_ids[i] = ids[i];
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;

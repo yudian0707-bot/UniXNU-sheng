@@ -956,6 +956,23 @@ static const char d_led_mode[] BDE_DC = "Front privacy green LED mode (0=auto, 1
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, "I",
             d_led_mode);
 
+extern volatile uint32_t sheng_touch_rotation_deg __attribute__((weak_import));
+static int unixnu_touch_rotation SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_touch_rotation_deg) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_touch_rotation_deg, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 90 && value != 180 && value != 270) return EINVAL;
+  __atomic_store_n(&sheng_touch_rotation_deg, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_touch_rot[] BDE_DC = "Published touch coordinate rotation in degrees (0, 90, 180, 270)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_rotation, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_touch_rotation, "I",
+            d_touch_rot);
+
 static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   const uint32_t mode = sheng_power_read_mode();

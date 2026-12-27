@@ -20,11 +20,14 @@ extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
+extern "C" bool sheng_ext_display_is_registered(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
 static IOService *activeExternalDisplay,*activeExternalNub;
+static bool activeExternalDtAttached = false;
+static IOLock *activeExternalDtLock = nullptr;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -562,14 +565,29 @@ extern "C" void sheng_devauth_probe(void) __attribute__((weak_import));   // mac
 #endif
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
+extern "C" void sheng_torch_probe(void) __attribute__((weak_import));
+extern "C" void sheng_telemetry_probe(void) __attribute__((weak_import));
 extern "C" void sheng_fingerprint_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
+extern "C" void sheng_ext_display_publish_dt(void) {
+    if (activeExternalDtLock) IOLockLock(activeExternalDtLock);
+    if (!activeExternalDtAttached && activeExternalNub) {
+        IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+        if (dtParent) {
+            activeExternalNub->setName("dispext0", gIODTPlane);
+            activeExternalDtAttached = activeExternalNub->attachToParent(dtParent, gIODTPlane);
+            OSSafeReleaseNULL(dtParent);
+        }
+    }
+    if (activeExternalDtLock) IOLockUnlock(activeExternalDtLock);
+}
 extern "C" int sheng_ext_display_attach(void) {
     if (activeExternalDisplay) return 0;
     if (!&sheng_external_display_allocate) return -1;
+    if (!activeExternalDtLock) activeExternalDtLock = IOLockAlloc();
     IOService *parent = IOService::getResourceService();
     IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
     if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
@@ -594,10 +612,17 @@ extern "C" int sheng_ext_display_attach(void) {
                 if (extAttached) extStarted = extDisp->start(extNub);
             }
             if (extStarted) {
+                if (activeExternalDtLock) IOLockLock(activeExternalDtLock);
                 activeExternalDisplay = extDisp;
                 activeExternalNub = extNub;
+                activeExternalDtAttached = extDt;
                 extDisp = nullptr;
                 extNub = nullptr;
+                if (activeExternalDtAttached && &sheng_ext_display_is_registered && !sheng_ext_display_is_registered()) {
+                    activeExternalNub->detachFromParent(dtParent, gIODTPlane);
+                    activeExternalDtAttached = false;
+                }
+                if (activeExternalDtLock) IOLockUnlock(activeExternalDtLock);
                 rc = 0;
             } else {
                 IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
@@ -721,6 +746,8 @@ void native_legacy_display_late_probe(void) {
 #endif
     if (sheng_keyboard_probe) sheng_keyboard_probe();
     if (sheng_sleep_probe) sheng_sleep_probe();
+    if (sheng_torch_probe) sheng_torch_probe();
+    if (sheng_telemetry_probe) sheng_telemetry_probe();
     if (sheng_fingerprint_probe) sheng_fingerprint_probe();
     if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();
     sheng_dpu_probe();

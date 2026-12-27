@@ -57,6 +57,10 @@ char native_cpufreq_row[120];
 volatile uint32_t native_cpufreq_stage;
 // Mode 4, per domain over the last 10 s: level changes, mean MHz, mean busy % of the busiest CPU
 volatile uint32_t native_cpufreq_gov[9];
+// Numeric per-domain telemetry for ShengTelemetry (kHz, zero-lock snapshot copies).
+volatile uint32_t native_cpufreq_cur_khz[3];
+volatile uint32_t native_cpufreq_cap_khz[3];
+volatile uint32_t native_cpufreq_max_khz[3];
 // Mode 4: touch boosts started since boot
 volatile uint32_t native_cpufreq_boosts;
 // Mode 4: frame floors started, governor windows spent in one
@@ -432,6 +436,7 @@ void snapshotDomain(unsigned d, bool enabled, bool ready, uint32_t busyPm) {
     if (gLevels[d].count) {
         s.minKHz = gLevels[d].khz[0]; s.maxKHz = gLevels[d].khz[gLevels[d].count - 1];
     }
+    __atomic_store_n(&native_cpufreq_max_khz[d], s.maxKHz ? s.maxKHz : s.lutMaxKHz, __ATOMIC_RELEASE);
     s.boostKHz = gLevels[d].hasBoost ? gLevels[d].boostKHz : 0;
     s.boostActive = enabled && gLevels[d].hasBoost && w.voted >= 0 && w.voted == gLevels[d].boostIndex;
     s.busyPm = busyPm;
@@ -439,6 +444,7 @@ void snapshotDomain(unsigned d, bool enabled, bool ready, uint32_t busyPm) {
     s.stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
     s.voteValid = w.voted >= 0;
     if (s.voteValid) s.voteKHz = w.votedKHz;
+    __atomic_store_n(&native_cpufreq_cur_khz[d], s.stateKHz ? s.stateKHz : s.voteKHz, __ATOMIC_RELEASE);
 }
 
 void snapshotL3() {
@@ -1262,11 +1268,13 @@ void governorThread(void *, wait_result_t) {
                 want = l.count;
             // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
             bool thermalUrgent = false;
+            uint32_t domCapKHz = l.khz[effMax];
             if (capSnap) {
                 if (gThermalLegacy) {
                     const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], capSnap->over_any != 0);
                     if (pct < 100u) {
                         const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
+                        if (capKHz < domCapKHz) domCapKHz = (uint32_t)capKHz;
                         const unsigned minSafe = sheng_cpufreq_min_safe_index(l.khz, l.count, d, effEFloorKHz);
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > minSafe && l.khz[want] > capKHz) --want;
@@ -1275,6 +1283,7 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t capKHz = sheng_thermal_domain_cap_khz(
                         d, l.khz[nonTurboMax], effEFloorKHz, capSnap->cpu_mc[d], pHotMc,
                         effPressure, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
+                    if (capKHz < domCapKHz) domCapKHz = capKHz;
                     if (capKHz < l.khz[nonTurboMax]) {
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;
@@ -1289,6 +1298,7 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t d0Cap = sheng_d0_framing_cap_khz(
                     l.khz[nonTurboMax], effEFloorKHz, 1, renderFraming ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, pLmhActive ? 1 : 0, goldShedSt.active);
+                if (d0Cap < domCapKHz) domCapKHz = d0Cap;
                 if (d0Cap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
@@ -1302,6 +1312,7 @@ void governorThread(void *, wait_result_t) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, renderFraming ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
+                if (d1Cap < domCapKHz) domCapKHz = d1Cap;
                 if (d1Cap < l.khz[nonTurboMax]) {
                     const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;
                     const uint32_t prevWant = want;
@@ -1314,6 +1325,7 @@ void governorThread(void *, wait_result_t) {
                 const int32_t domMc = capSnap ? capSnap->cpu_mc[d] : kThermalNone;
                 const uint32_t gkCap = sheng_game_knee_cap_khz(
                     d, l.khz[nonTurboMax], domMc, pHotMc, gGameKneeEnabled ? 1 : 0, 1);
+                if (gkCap < domCapKHz) domCapKHz = gkCap;
                 if (gkCap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
@@ -1324,6 +1336,7 @@ void governorThread(void *, wait_result_t) {
             if (antiLmhActive && d > 0u) {
                 const uint32_t antiCap = sheng_anti_lmh_cap_khz(
                     d, l.khz[nonTurboMax], pHotMc, gAntiLmhEnabled ? 1 : 0, 1, gpuBusyPm);
+                if (antiCap < domCapKHz) domCapKHz = antiCap;
                 if (antiCap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
@@ -1331,6 +1344,7 @@ void governorThread(void *, wait_result_t) {
                     if (want < prevWant || (want < cur[d] && curKHz > antiCap)) thermalUrgent = true;
                 }
             }
+            __atomic_store_n(&native_cpufreq_cap_khz[d], domCapKHz, __ATOMIC_RELEASE);
             if (want > cur[d]) {
                 cur[d] = want; downNs[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
