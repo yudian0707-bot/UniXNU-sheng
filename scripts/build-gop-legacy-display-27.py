@@ -243,7 +243,9 @@ if MACOS and BUILD == '26C5035r':
         '    }',
         1,
     )
-    nld_src = OUT / 'NativeLegacyDisplay.patched.cpp'
+    nld_patch_dir = OUT / 'patched'
+    nld_patch_dir.mkdir(exist_ok=True)
+    nld_src = nld_patch_dir / 'NativeLegacyDisplay.cpp'
     nld_src.write_text(nld_patched)
     nld_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
     nld_cmd, nld_args, nld_i = [], nld_recipe['arguments'], 0
