@@ -123,7 +123,7 @@ void publishState(IOService *self)
     native_torch_stats[5] = static_cast<int32_t>(ma);
     self->setProperty("sheng-torch-state", state);
     self->setProperty("sheng-torch-lit", lit);
-    self->setProperty("sheng-torch-ma", ma, 32);
+    self->setProperty("sheng-torch-ma", static_cast<unsigned long long>(ma), 32);
     if (changed) {
         self->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sheng-torch-ma"));
     }
@@ -186,9 +186,9 @@ OSDefineMetaClassAndStructors(ShengTorch, IOService)
 bool ShengTorch::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
-    setProperty("sheng-torch", gMode, 32);
+    setProperty("sheng-torch", static_cast<unsigned long long>(gMode), 32);
     setProperty("sheng-torch-lit", false);
-    setProperty("sheng-torch-ma", 0u, 32);
+    setProperty("sheng-torch-ma", 0ull, 32);
     setProperty("sheng-torch-state", "starting");
     gSelf = this;
     thread_t t = nullptr;

@@ -40,7 +40,7 @@ class ShengTelemetry : public IOService {
     IOTimerEventSource *timer = nullptr;
 
     void setU32(const char *key, uint32_t val) {
-        setProperty(key, val, 32);
+        setProperty(key, static_cast<unsigned long long>(val), 32);
     }
 
     void setS32(const char *key, int32_t val) {
