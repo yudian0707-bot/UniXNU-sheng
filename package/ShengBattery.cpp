@@ -197,19 +197,26 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t generation = 0, status = 0;
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         const uint64_t now = chargeNowMs();
+        const int pmic_online = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0;
+        const int ucsi_connected = ((status >> 19) & 1) != 0;
         if (!cableKnown || generation != cableGeneration) {
-            cableKnown = true; cableGeneration = generation; usbDisconnected = false;
-            sheng_charge_auth_reconnect(&auth, now);
-            authTimer->cancelTimeout();
-            sheng_battmgr_refresh(&bm, 1);
+            cableKnown = true; cableGeneration = generation;
+            const bool dpCurrentlyActive = (&sheng_dp_is_active && sheng_dp_is_active());
+            if ((!pmic_online && !ucsi_connected) || (!dpCurrentlyActive && !auth.adapter_verified)) {
+                usbDisconnected = false;
+                sheng_charge_auth_reconnect(&auth, now);
+                authTimer->cancelTimeout();
+            }
+            sheng_battmgr_refresh(&bm, 0);
         }
-        const int connected = ((status >> 19) & 1) && !usbDisconnected;
+        const int connected = (ucsi_connected || pmic_online) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
-        /* Accept either UCSI PD sink OR firmware RealType PD/DRP/PPS for MiPPS auth. */
-        const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
-        const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
-                          real_type >= 6 && real_type <= 8;
-        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
+        /* Accept either UCSI PD sink OR firmware RealType/Adapter/UsbType PD/DRP/PPS for MiPPS auth. */
+        int pmic_pd = 0;
+        if (((bm.valid >> BmUsbAdapter) & 1u) && bm.value[BmUsbAdapter] >= 6 && bm.value[BmUsbAdapter] <= 8) pmic_pd = bm.value[BmUsbAdapter];
+        else if (((bm.valid >> BmRealType) & 1u) && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8) pmic_pd = bm.value[BmRealType];
+        else if (((bm.valid >> BmUsbType) & 1u) && bm.value[BmUsbType] >= 6 && bm.value[BmUsbType] <= 8) pmic_pd = bm.value[BmUsbType];
+        sheng_charge_auth_observe(&auth, connected, pmic_pd ? pmic_pd : (pd_sink ? 6 : 5), now);
         scheduleDpRoleSwap(generation, status);
         return true;
     }
@@ -635,7 +642,14 @@ class ShengBattery : public IOPMPowerSource {
                     auth.host_ready = -16;
                 } else {
                     auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
-                    if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                    const bool ucsiBusy = ucsiPending || (qcom_ucsi_polling && qcom_ucsi_polling());
+                    if (!auth.host_ready && !auth.host_role_sent && !ucsiBusy && qcom_ucsi_request_data_host) {
+                        const uint32_t ucsiBytes = qcom_ucsi_request_data_host(ucsiOut);
+                        if (ucsiBytes > 0) {
+                            auth.host_role_sent = 1;
+                            ucsiSend(ucsiBytes);
+                        }
+                    }
                 }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);

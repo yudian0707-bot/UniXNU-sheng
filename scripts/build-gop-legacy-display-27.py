@@ -14,7 +14,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
-from kernel_target import ARCH, IOS_VERSION, TRIPLE
+from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument('--pagesize', default=os.environ.get('UNIXNU_PAGE_SIZE') or '16384')
@@ -102,6 +102,18 @@ PROTOTYPES = {
     'protectionBits': 'uint64_t protectionBits()'}
 # A macOS fixture carries its own prototypes (the reference labels plus the family hooks it implements).
 PROTOTYPES = abi.get('prototypes', PROTOTYPES)
+if MACOS and BUILD == '26C5035r':
+    # Wire Night Shift / True Tone (slot 309) and brightness correction (slot 314) via verified
+    # 25IOMobileFramebufferLegacy aliases matching _ZN19IOMobileFramebuffer10set_matrixEjPA3_A3_Ky (0x8901)
+    # and _ZN19IOMobileFramebuffer23setBrightnessCorrectionEj (0x15d0) without mutating the JSON fixture.
+    abi['methods']['set_matrix'] = 309
+    abi['methods']['setBrightnessCorrection'] = 314
+    PROTOTYPES['set_matrix'] = 'IOReturn set_matrix(unsigned int,const unsigned long long (*)[3][3])'
+    PROTOTYPES['setBrightnessCorrection'] = 'IOReturn setBrightnessCorrection(unsigned int)'
+    abi['names'].pop('opaque309', None)
+    abi['names'].pop('opaque314', None)
+    abi['names']['set_matrix'] = ['opaque309_106289', 'EjPA3_A3_Ky']
+    abi['names']['setBrightnessCorrection'] = ['opaque314_192180', 'Ej']
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
 pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
@@ -204,7 +216,59 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+if MACOS and BUILD == '26C5035r':
+    # Patch a copy of NativeLegacyDisplay.cpp inside build/ (never mutating ../UniXNU) to forward
+    # slots 309/314 into ShengDpu9Backend's DSPP0+DSPP1 PCC v4.0 Night Shift hooks.
+    nld_orig = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
+    cls_anchor = 'class NativeLegacyDisplay : public IOMobileFramebufferLegacy'
+    mtx_anchor = '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}'
+    require(nld_orig.count(cls_anchor) == 1, 'Unique NativeLegacyDisplay class anchor')
+    require(nld_orig.count(mtx_anchor) == 1, 'Unique swapSetColorMatrix anchor')
+    nld_patched = nld_orig.replace(
+        cls_anchor,
+        'extern "C" {\n'
+        'int native_dpu9_set_matrix(uint32_t, const uint64_t *);\n'
+        'int native_dpu9_set_brightness_correction(uint32_t);\n'
+        '}\n' + cls_anchor,
+        1,
+    ).replace(
+        mtx_anchor,
+        mtx_anchor + '\n'
+        '    IOReturn set_matrix(unsigned int location,const unsigned long long (*matrix)[3][3]) override {\n'
+        '        const int rc=native_dpu9_set_matrix(location,matrix?reinterpret_cast<const uint64_t *>(&(*matrix)[0][0]):nullptr);\n'
+        '        return rc==0?kIOReturnSuccess:kIOReturnBadArgument;\n'
+        '    }\n'
+        '    IOReturn setBrightnessCorrection(unsigned int gain) override {\n'
+        '        return native_dpu9_set_brightness_correction(gain)==0?kIOReturnSuccess:kIOReturnBadArgument;\n'
+        '    }',
+        1,
+    )
+    nld_src = OUT / 'NativeLegacyDisplay.patched.cpp'
+    nld_src.write_text(nld_patched)
+    nld_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+    nld_cmd, nld_args, nld_i = [], nld_recipe['arguments'], 0
+    while nld_i < len(nld_args):
+        value = nld_args[nld_i]
+        if value == nld_recipe['file']:
+            nld_cmd.append(str(nld_src))
+        elif value == '-o':
+            nld_cmd += ['-o', str(OUT / 'NativeLegacyDisplay.o')]
+            nld_i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            nld_i += 1
+        elif value == '-Xclang' and nld_args[nld_i + 1].startswith('-W'):
+            nld_i += 1
+        elif not value.startswith('-W'):
+            nld_cmd.append(value)
+        nld_i += 1
+    nld_cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
+                '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
+                '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer')]
+    run(nld_cmd, cwd=nld_recipe['directory'])
+    check_object((OUT / 'NativeLegacyDisplay.o').read_bytes(), 'NativeLegacyDisplay')
+    print(f'NativeLegacyDisplay (PCC Night Shift patched): -Werror build and {TRIPLE} object audit passed')
+else:
+    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
 

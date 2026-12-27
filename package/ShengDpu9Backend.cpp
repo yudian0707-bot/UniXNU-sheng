@@ -118,6 +118,16 @@ constexpr uint32_t kSsppMultirectOp   = 0x0158u;
 constexpr uint32_t kCtlFlushLm0       = 1u << 6;
 constexpr uint32_t kCtlFlushLm1       = 1u << 7;
 
+// SM8550 DPU 9.0 DSPP / PCC v4.0 constants (verified against mainline Linux
+// dpu_9_0_sm8550.h: DSPP0=0x54000, DSPP1=0x56000, len=0x1800, stride=0x2000;
+// note Sm8550Dpu9Catalog.h carries kDsppStride=0x1000 which must NOT be used here).
+constexpr uint32_t kShengDsppBase       = 0x54000u;
+constexpr uint32_t kShengDsppStride     = 0x02000u;
+constexpr uint32_t kShengDsppPccOffset  = 0x01700u;
+constexpr uint32_t kCtlDsppFlushBase    = 0x0013cu;
+constexpr uint32_t kCtlDsppPccFlushBit  = 1u << 4;
+constexpr uint32_t kCtlFlushDspp        = 1u << 29;
+
 // MMIO abstraction (real IODeviceMemory in kernel, mock register bank in host tests).
 struct MmioOps {
     void *cookie;
@@ -267,6 +277,9 @@ struct Dpu9State {
 
 Dpu9State gDpu9;
 
+void dpu9InitPccLock();
+void dpu9ReplayPcc(Dpu9State &st);
+
 static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
                           bool active[sm8550_dpu9::kMaxLayers],
                           sm8550_dpu9::Geometry geom[sm8550_dpu9::kMaxLayers],
@@ -334,7 +347,10 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
         }
     }
     const bool allowDma45 = !(&sheng_dp_dpu_is_active && sheng_dp_dpu_is_active());
-    return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, allowDma45, true, plan);
+    if (!sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, allowDma45, true, plan)) return false;
+    // VIG2/3 are reserved for source-split external scaling while DP owns CTL1.
+    // Multi-layer boot configurations opt out of external scaling.
+    return allowDma45 || count > 1u || !(plan.pipeMask & 0xcu);
 }
 
 static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
@@ -587,6 +603,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->hasLayout = false;
     st->pendingFlushMask = 0u;
     syncUbwcDiag();
+    dpu9ReplayPcc(*st);
     return true;
 }
 
@@ -696,6 +713,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
+        dpu9ReplayPcc(*st);
     }
     return true;
 }
@@ -1111,6 +1129,7 @@ void sheng_dpu9_backend_probe(void) {
     unsigned scanout = 0u;
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
+    dpu9InitPccLock();
     unsigned ubwcMode = 0u;
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
         __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
@@ -1126,5 +1145,193 @@ void sheng_dpu9_backend_probe(void) {
 
 const NativeDpuBackendOps *sheng_dpu9_backend_ops(void) {
     return &gShengDpu9Ops;
+}
+}
+
+namespace {
+struct PccState {
+    int32_t mode = 1; // 0=bypass, 1=macOS Night Shift/True Tone, 2=warm 3500K diag test
+    sm8550_dpu9::Matrix macMatrix = sm8550_dpu9::kUnityMatrix;
+    uint32_t correctionQ16 = 65536u;
+    bool active = false;
+    int32_t setMatrixCalls = 0;
+    int32_t appliedCount = 0;
+    int32_t corrCalls = 0;
+};
+
+PccState gPcc;
+#ifndef SHENG_DPU9_HOST_TEST
+IOLock *gPccLock = nullptr;
+void pccLock() { if (gPccLock) IOLockLock(gPccLock); }
+void pccUnlock() { if (gPccLock) IOLockUnlock(gPccLock); }
+#else
+void pccLock() {}
+void pccUnlock() {}
+#endif
+
+int32_t q32ToMilli(int64_t q) {
+    const __int128 num = static_cast<__int128>(q) * 1000 + (q >= 0 ? (sm8550_dpu9::kQ32One / 2) : -(sm8550_dpu9::kQ32One / 2));
+    return static_cast<int32_t>(num / sm8550_dpu9::kQ32One);
+}
+
+int64_t scaleQ32ByQ16(int64_t q, uint32_t gainQ16) {
+    const __int128 prod = static_cast<__int128>(q) * static_cast<__int128>(gainQ16);
+    const __int128 rounded = (prod + (prod >= 0 ? 32768 : -32768)) / 65536;
+    const int64_t lo = -4LL * sm8550_dpu9::kQ32One;
+    const int64_t hi = 4LL * sm8550_dpu9::kQ32One - (1LL << 17);
+    if (rounded < lo) return lo;
+    if (rounded > hi) return hi;
+    return static_cast<int64_t>(rounded);
+}
+} // namespace
+
+extern "C" {
+// [0] mode, [1] active, [2] set_matrix calls, [3] applied count,
+// [4] correction calls, [5] last correction Q16, [6] eff R[0] milli, [7] eff B[8] milli
+volatile int32_t native_dpu9_pcc_diag[8];
+}
+
+namespace {
+void applyPccLocked(Dpu9State &st) {
+    native_dpu9_pcc_diag[0] = gPcc.mode;
+    native_dpu9_pcc_diag[2] = gPcc.setMatrixCalls;
+    native_dpu9_pcc_diag[4] = gPcc.corrCalls;
+    native_dpu9_pcc_diag[5] = static_cast<int32_t>(gPcc.correctionQ16);
+    if (!st.started || st.blanked || !st.io.wrMdp) return;
+
+    sm8550_dpu9::AffineMatrix eff = sm8550_dpu9::kUnityAffine;
+    if (gPcc.mode == 2) {
+        eff.m.q[0] = sm8550_dpu9::kQ32One;
+        eff.m.q[4] = (sm8550_dpu9::kQ32One * 820) / 1000;
+        eff.m.q[8] = (sm8550_dpu9::kQ32One * 560) / 1000;
+    } else if (gPcc.mode == 1) {
+        for (unsigned k = 0; k < 9u; ++k) {
+            eff.m.q[k] = scaleQ32ByQ16(gPcc.macMatrix.q[k], gPcc.correctionQ16);
+        }
+    }
+
+    sm8550_dpu9::PccRegs regs{};
+    if (!sm8550_dpu9::encodePccRegs(eff, regs)) return;
+
+    const uint32_t ctl0 = sm8550_dpu9::ctlBase(0u);
+    const unsigned dsppCount = (st.topo.mixers < 2u ? st.topo.mixers : 2u);
+    for (unsigned d = 0; d < dsppCount; ++d) {
+        const uint32_t pcc = kShengDsppBase + d * kShengDsppStride + kShengDsppPccOffset;
+        if (regs.opMode == 0u) {
+            st.io.wrMdp(st.io.cookie, pcc + 0x00u, 0u);
+        } else {
+            for (unsigned i = 0; i < 33u; ++i) {
+                st.io.wrMdp(st.io.cookie, pcc + 0x04u + i * 4u, regs.words[i]);
+            }
+            st.io.wrMdp(st.io.cookie, pcc + 0x00u, 1u);
+        }
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlDsppFlushBase + d * 4u, kCtlDsppPccFlushBit);
+    }
+    st.io.barrier(st.io.cookie);
+    st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushDspp);
+    st.io.barrier(st.io.cookie);
+
+    gPcc.active = (regs.opMode != 0u);
+    ++gPcc.appliedCount;
+    native_dpu9_pcc_diag[1] = gPcc.active ? 1 : 0;
+    native_dpu9_pcc_diag[3] = gPcc.appliedCount;
+    native_dpu9_pcc_diag[6] = q32ToMilli(eff.m.q[0]);
+    native_dpu9_pcc_diag[7] = q32ToMilli(eff.m.q[8]);
+}
+
+void dpu9InitPccLock() {
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gPccLock) gPccLock = IOLockAlloc();
+    unsigned pccArg = 1u;
+    if (PE_parse_boot_argn("dpu-pcc", &pccArg, sizeof(pccArg)) && pccArg <= 2u) {
+        pccLock();
+        gPcc.mode = static_cast<int32_t>(pccArg);
+        native_dpu9_pcc_diag[0] = gPcc.mode;
+        pccUnlock();
+    }
+#endif
+}
+
+void dpu9ReplayPcc(Dpu9State &st) {
+    pccLock();
+    applyPccLocked(st);
+    pccUnlock();
+}
+} // namespace
+
+extern "C" {
+
+int native_dpu9_set_matrix(uint32_t location, const uint64_t *raw9) {
+    pccLock();
+    ++gPcc.setMatrixCalls;
+    native_dpu9_pcc_diag[2] = gPcc.setMatrixCalls;
+    if (location != 9u) {
+        pccUnlock();
+        return 0;
+    }
+    if (!raw9) {
+        gPcc.macMatrix = sm8550_dpu9::kUnityMatrix;
+        gPcc.correctionQ16 = 65536u;
+        applyPccLocked(gDpu9);
+        pccUnlock();
+        return 0;
+    }
+    bool allZero = true;
+    bool isId = true;
+    sm8550_dpu9::Matrix mat{};
+    for (unsigned k = 0; k < 9u; ++k) {
+        const uint64_t w = raw9[k];
+        if (w != 0u) allZero = false;
+        if (w != ((k % 4u == 0u) ? (1ull << 32) : 0ull)) isId = false;
+        mat.q[k] = static_cast<int64_t>(w);
+    }
+    // Blanking blackout guard: corebrightnessd emits all-zero matrices around display blank.
+    if (allZero) {
+        pccUnlock();
+        return 0;
+    }
+    if (!sm8550_dpu9::validMatrix(mat)) {
+        pccUnlock();
+        return -1;
+    }
+    if (isId) {
+        gPcc.macMatrix = sm8550_dpu9::kUnityMatrix;
+        gPcc.correctionQ16 = 65536u;
+    } else {
+        gPcc.macMatrix = mat;
+    }
+    applyPccLocked(gDpu9);
+    pccUnlock();
+    return 0;
+}
+
+int native_dpu9_set_brightness_correction(uint32_t gainQ16) {
+    pccLock();
+    ++gPcc.corrCalls;
+    native_dpu9_pcc_diag[4] = gPcc.corrCalls;
+    if (gainQ16 == 0u || gainQ16 > 4u * 65536u) {
+        pccUnlock();
+        return 0;
+    }
+    gPcc.correctionQ16 = gainQ16;
+    applyPccLocked(gDpu9);
+    pccUnlock();
+    return 0;
+}
+
+int32_t native_dpu9_pcc_get_mode(void) {
+    pccLock();
+    const int32_t m = gPcc.mode;
+    pccUnlock();
+    return m;
+}
+
+int native_dpu9_pcc_set_mode(int32_t mode) {
+    if (mode < 0 || mode > 2) return -1;
+    pccLock();
+    gPcc.mode = mode;
+    applyPccLocked(gDpu9);
+    pccUnlock();
+    return 0;
 }
 }

@@ -22,6 +22,9 @@ volatile int32_t native_als_stats[16];
  * [3] als_suid.high lo32, [4] last ind src_suid.low lo32, [5] suid mismatch count,
  * [6] total sub-events seen, [7] last error event code, [8..15] ring of last 8 msg_ids. */
 volatile uint32_t native_als_ev_stats[16];
+/* [0] rgb_suid.low lo32, [1] rgb_suid.high lo32, [2] rgb_enabled, [3] rgb_samples,
+ * [4] rgb_data_count, [5..15] raw IEEE-754 float bits data_bits[0..10] from stk3bcx "rgb". */
+volatile uint32_t native_als_rgb_stats[16];
 char native_als_pkt_log[640];
 static uint32_t gAlsPktPos;
 static uint32_t gAlsPktCount;
@@ -37,6 +40,7 @@ extern void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import))
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
+#define SHENG_RGB_DATA_TYPE   "rgb"
 
 typedef struct {
     uint32_t mode;
@@ -47,7 +51,10 @@ typedef struct {
     uint8_t suid_req_sent;
     uint8_t has_suid;
     uint8_t sensor_enabled;
+    uint8_t has_rgb_suid;
+    uint8_t rgb_enabled;
     QshSuid als_suid;
+    QshSuid rgb_suid;
     ShengAlsController ctrl;
     volatile uint32_t display_active;
     volatile uint32_t manual_seq;
@@ -146,6 +153,9 @@ static void send_suid_lookup(void)
     }
     gAls.suid_req_sent = 1;
     native_als_stats[1] = 3;
+    /* Probe Sensortek stk3bcx "rgb" CCT sensor alongside "ambient_light"; non-fatal on lux-only units. */
+    const size_t rn = qsh_pb_encode_suid_lookup(pb, sizeof pb, SHENG_RGB_DATA_TYPE);
+    if (rn) (void)send_pb(pb, rn);
 }
 
 static void send_enable(void)
@@ -159,6 +169,16 @@ static void send_enable(void)
     }
     gAls.sensor_enabled = 1;
     native_als_stats[1] = 5;
+}
+
+static void send_rgb_enable(void)
+{
+    uint8_t pb[128];
+    if (!gAls.svc_up || !gAls.has_rgb_suid || gAls.rgb_enabled) return;
+    const size_t n = qsh_pb_encode_on_change_enable(pb, sizeof pb, gAls.rgb_suid);
+    if (!n || send_pb(pb, n) != 0) return;
+    gAls.rgb_enabled = 1;
+    native_als_rgb_stats[2] = 1u;
 }
 
 /* Keep the sensor stream alive under APSS NO_WAKEUP delivery when the panel turns off so
@@ -217,6 +237,16 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
     const int active = __atomic_load_n(&gAls.display_active, __ATOMIC_ACQUIRE) != 0u;
     gAls.ctrl.display_active = (uint8_t)active;
 
+    if (ev.has_suid_resp && str_eq(ev.suid_data_type, SHENG_RGB_DATA_TYPE)) {
+        native_als_rgb_stats[0] = (uint32_t)ev.found_suid.low;
+        native_als_rgb_stats[1] = (uint32_t)ev.found_suid.high;
+        if (ev.found_suid.low == 0u && ev.found_suid.high == 0u) return;
+        gAls.rgb_suid = ev.found_suid;
+        gAls.has_rgb_suid = 1;
+        send_rgb_enable();
+        return;
+    }
+
     if (ev.has_suid_resp && str_eq(ev.suid_data_type, SHENG_ALS_DATA_TYPE)) {
         native_als_ev_stats[2] = (uint32_t)ev.found_suid.low;
         native_als_ev_stats[3] = (uint32_t)ev.found_suid.high;
@@ -225,6 +255,14 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         gAls.has_suid = 1;
         native_als_stats[1] = 4;
         send_enable();
+        return;
+    }
+
+    if (ev.has_sensor_data && ev.data_count >= 1u && gAls.has_rgb_suid && qsh_suid_eq(ev.src_suid, gAls.rgb_suid)) {
+        native_als_rgb_stats[3] = native_als_rgb_stats[3] + 1u;
+        native_als_rgb_stats[4] = ev.data_count;
+        const uint32_t n = ev.data_count < 11u ? ev.data_count : 11u;
+        for (uint32_t i = 0; i < n; ++i) native_als_rgb_stats[5u + i] = ev.data_bits[i];
         return;
     }
 
@@ -274,6 +312,9 @@ static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t
         gAls.suid_req_sent = 0;
         gAls.has_suid = 0;
         gAls.sensor_enabled = 0;
+        gAls.has_rgb_suid = 0;
+        gAls.rgb_enabled = 0;
+        native_als_rgb_stats[2] = 0u;
         native_als_stats[1] = 1;
         native_als_stats[2] = -1;
         native_als_stats[3] = -1;
@@ -286,6 +327,9 @@ static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t
     gAls.suid_req_sent = 0;
     gAls.has_suid = 0;
     gAls.sensor_enabled = 0;
+    gAls.has_rgb_suid = 0;
+    gAls.rgb_enabled = 0;
+    native_als_rgb_stats[2] = 0u;
     native_als_stats[1] = 2;
     native_als_stats[2] = (int32_t)node;
     native_als_stats[3] = (int32_t)port;
@@ -327,6 +371,7 @@ void sheng_als_attach(void)
     native_als_stats[3] = -1;
     native_als_stats[14] = 1;
     for (unsigned i = 0; i < 16u; ++i) native_als_ev_stats[i] = 0u;
+    for (unsigned i = 0; i < 16u; ++i) native_als_rgb_stats[i] = 0u;
     gAlsPktPos = 0u;
     gAlsPktCount = 0u;
     native_als_pkt_log[0] = '\0';

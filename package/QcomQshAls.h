@@ -282,7 +282,7 @@ typedef struct {
     QshSuid found_suid;
     int has_sensor_data;
     uint32_t data_count;
-    uint32_t data_bits[4]; /* raw IEEE-754 float bits */
+    uint32_t data_bits[12]; /* raw IEEE-754 float bits (rgb carries up to ~10 floats) */
     uint32_t accuracy;
     uint32_t suid_count;
     uint32_t ev_count;
@@ -404,14 +404,14 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         if (qshpb_get_bytes(&dr, dw, &fp, &flen) != QSHPB_OK) return -1;
                         if (flen % 4u != 0u) return -1;
                         size_t cnt = flen / 4u;
-                        for (size_t k = 0; k < cnt && out->data_count < 4u; k++) {
+                        for (size_t k = 0; k < cnt && out->data_count < 12u; k++) {
                             out->data_bits[out->data_count++] = qsh_rd32(fp + k * 4u);
                         }
                         out->has_sensor_data = 1;
                     } else if (df == 1u && dw == QSHPB_WT_I32) {
                         uint32_t bits = 0;
                         if (qshpb_get_fixed32(&dr, dw, &bits) != QSHPB_OK) return -1;
-                        if (out->data_count < 4u) out->data_bits[out->data_count++] = bits;
+                        if (out->data_count < 12u) out->data_bits[out->data_count++] = bits;
                         out->has_sensor_data = 1;
                     } else if (df == 2u && dw == QSHPB_WT_VARINT) {
                         uint64_t st = 0;

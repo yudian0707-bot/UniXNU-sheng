@@ -425,6 +425,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | 
 // Read with `sysctl -n kern.unixnu_als_diag`.
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_als_rgb_stats[16] __attribute__((weak_import));
 extern char native_als_pkt_log[640] __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
@@ -456,6 +457,15 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, cap - at, f_alsev,
                      e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
                      e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_rgb_stats) {
+    static const char f_alsrgb[] BDE_DC =
+      "als-rgb: suid=%x:%x en=%u smp=%u n=%u d=%x,%x,%x,%x,%x,%x,%x,%x,%x,%x\n";
+    const volatile uint32_t *g = native_als_rgb_stats;
+    int n = snprintf(text + at, cap - at, f_alsrgb,
+                     g[0], g[1], g[2], g[3], g[4],
+                     g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14]);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_als_pkt_log && native_als_pkt_log[0]) {
@@ -1019,6 +1029,45 @@ static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 static const char d_dpu_ubwc_scanout[] BDE_DC = "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)";
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_dpu_ubwc_scanout, "I", d_dpu_ubwc_scanout);
+
+extern volatile int32_t native_dpu9_pcc_diag[8] __attribute__((weak_import));
+extern int32_t native_dpu9_pcc_get_mode(void) __attribute__((weak_import));
+extern int native_dpu9_pcc_set_mode(int32_t mode) __attribute__((weak_import));
+
+static int unixnu_dpu9_pcc_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_pcc_diag) return ENOTSUP;
+  char text[192];
+  const volatile int32_t *p = native_dpu9_pcc_diag;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_pcc[] BDE_DC =
+      "mode=%d active=%d mat_calls=%d applied=%d corr_calls=%d corr_q16=%d r_milli=%d b_milli=%d\n";
+  const int n = snprintf(text, sizeof text, f_pcc,
+                         p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_dpu9_pcc_diag[] BDE_DC = "SM8550 DPU 9.0 DSPP0+DSPP1 PCC v4.0 Night Shift telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_pcc_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_pcc_diag, "A", d_dpu9_pcc_diag);
+
+static int unixnu_dpu9_pcc_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_pcc_get_mode || !&native_dpu9_pcc_set_mode) return ENOTSUP;
+  int value = (int)native_dpu9_pcc_get_mode();
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 2) return EINVAL;
+  return native_dpu9_pcc_set_mode((int32_t)value) == 0 ? 0 : EIO;
+}
+static const char d_dpu9_pcc_mode[] BDE_DC = "SM8550 DPU 9.0 PCC Night Shift mode (0=off, 1=night-shift, 2=warm-test)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu9_pcc_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_pcc_mode, "I", d_dpu9_pcc_mode);
 
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",

@@ -498,6 +498,8 @@ struct ShengDpStatusSnapshot {
     uint32_t aux_err;
     uint32_t aux_last_stat;
     uint8_t  dpcd_ok;
+    uint8_t  base_rev, base_bw, base_lanes, base_aux;
+    uint8_t  ext_state, ext_rev, ext_bw, ext_lanes, hbr3_failed;
     struct ShengDpDpcdCaps dpcd;
     uint8_t  sink_count;
     uint32_t edid_bytes;
@@ -529,6 +531,7 @@ struct ShengDpStatusSnapshot {
     uint8_t  dpu_ubwc_active;
     uint32_t dpu_flips;
     uint32_t dpu_ubwc_flips;
+    uint32_t scaler_width, scaler_height, scaler_flips, scaler_rejects;
     uint32_t dpu_ubwc_errors;
     uint32_t dpu_ubwc_last_err;
     uint32_t dpu_frames;
@@ -770,7 +773,10 @@ static inline void sheng_dp_rational_approx(uint64_t num, uint64_t den,
 static inline uint32_t sheng_dp_max_pclk_for_link(uint32_t link_rate_khz, uint8_t lanes)
 {
     // 8b/10b link bandwidth: link_rate_khz is already symbol rate (kSym/s = kBytes/s per lane);
-    // 24bpp RGB uses 3 bytes/pixel; keep 5% margin (divide by 3.15).
+    // 24bpp RGB. HBR3 x2 carries 540 MHz raw. Admit reduced blanking up to
+    // 527.85 MHz (at least 2% spare), never a 533.25 or 594 MHz timing.
+    if (link_rate_khz == 810000u && lanes == 2u) return 527850u;
+    // Retain the original 5% guard for every other link.
     return (uint32_t)(((uint64_t)link_rate_khz * (uint64_t)lanes * 1000ULL) / 3150ULL);
 }
 
@@ -1173,6 +1179,29 @@ static inline int sheng_dp_dpcd_parse(const uint8_t dpcd[16], struct ShengDpDpcd
     return 1;
 }
 
+// DP 1.3+ extended receiver capability field. Never probe a legacy branch
+// without the presence bit. A rejected or truncated read leaves base intact.
+static inline int sheng_dp_has_ext_caps(const uint8_t base[16])
+{
+    return base && (base[14] & 0x80u);
+}
+
+static inline int sheng_dp_use_ext_caps(const uint8_t base[16], const uint8_t ext[16])
+{
+    struct ShengDpDpcdCaps caps;
+    if (!sheng_dp_has_ext_caps(base) || !ext || ext[0] < base[0]) return 0;
+    if (ext[0] != 0x13u && ext[0] != 0x14u && ext[0] != 0x20u && ext[0] != 0x21u) return 0;
+    if (ext[1] != 6u && ext[1] != 10u && ext[1] != 20u && ext[1] != 30u) return 0;
+    if (ext[1] == 30u && !(ext[3] & 0x80u)) return 0; // HBR3 requires TPS4
+    if ((ext[14] & 0x7fu) > 4u) return 0;
+    return sheng_dp_dpcd_parse(ext, &caps) && caps.max_lanes != 3u;
+}
+
+static inline uint32_t sheng_dp_usable_rate(uint32_t advertised, uint8_t failed)
+{
+    return failed && advertised == 810000u ? 540000u : advertised;
+}
+
 // Decides whether a discovered DP peer represents a live powered display rather than an
 // idle/unpowered USB-C-to-DP adapter/branch chip (which answers DPCD but has no EDID or sink).
 static inline int sheng_dp_sink_ready_for_display(uint8_t dp_level, uint8_t dpcd_ok,
@@ -1402,6 +1431,37 @@ static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
     return 1;
 }
 
+// R2: source-split VIG2/3 feed both mixers. Keep 4K60 as the physical timing.
+#define SHENG_HIDPI_PIXELS (5120u * 2880u)
+#define SHENG_HIDPI_FLUSH ((1u << 2) | (1u << 18))
+#define SHENG_HIDPI_FETCH (3u << 18)
+#define SHENG_HIDPI_LAYER ((1u << 24) | (2u << 6) | (2u << 26))
+#define SHENG_HIDPI_VIG2 (SHENG_DPU_VIG0 + 0x4000u)
+#define SHENG_HIDPI_VIG3 (SHENG_DPU_VIG0 + 0x6000u)
+
+static inline bool sheng_hidpi_size(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h) {
+    return w == 3840u && h == 2160u && sw >= w / 2u && sh >= h / 2u &&
+           sw <= 5120u && sh <= 2880u && !(sw & 1u) &&
+           (sw != w || sh != h);
+}
+
+struct ShengScalePlan {
+    uint32_t src, dst, dx, dy;
+};
+
+static inline bool sheng_hidpi_plan(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h,
+                                    uint32_t pitch, uint32_t bytes, uint32_t va,
+                                    uint32_t busy, struct ShengScalePlan *plan) {
+    if (!plan || !sheng_hidpi_size(sw, sh, w, h) || (busy & SHENG_HIDPI_FETCH) ||
+        !va || (va & 4095u) || bytes > (64u << 20) || (uint64_t)va + bytes > (1ull << 32) ||
+        pitch < sw * 4u || pitch > 0xffffu || (pitch & 3u) || sh > bytes / pitch) return false;
+    plan->src = (sh << 16) | (sw / 2u);
+    plan->dst = (h << 16) | (w / 2u);
+    plan->dx = (uint32_t)(((uint64_t)sw << 21) / w);
+    plan->dy = (uint32_t)(((uint64_t)sh << 21) / h);
+    return true;
+}
+
 static inline int sheng_dp_ubwc_covers(uint32_t total_bytes, uint32_t pixel_offset,
                                        uint32_t pixel_pitch, uint32_t flag_pitch,
                                        uint32_t width, uint32_t height)
@@ -1510,11 +1570,12 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
 
     if (pos + 1u < cap) {
         n = snprintf(out + pos, cap - pos,
-                     "aux ok=%u err=%u stat=%#x dpcd=%u(rev=%#x rate=%u lanes=%u ef=%u tps3=%u tps4=%u) sink=%u\n",
+                     "aux ok=%u err=%u stat=%#x dpcd=%u(rev=%#x rate=%u lanes=%u ef=%u tps3=%u tps4=%u) sink=%u base=%x/%x/%u aux14=%x ext=%u:%x/%x/%u hbr3fail=%u\n",
                      s->aux_ok, s->aux_err, s->aux_last_stat, s->dpcd_ok,
                      s->dpcd.rev, s->dpcd.max_link_rate_khz, s->dpcd.max_lanes,
                      s->dpcd.enhanced_frame, s->dpcd.tps3_supported, s->dpcd.tps4_supported,
-                     s->sink_count);
+                     s->sink_count, s->base_rev, s->base_bw, s->base_lanes, s->base_aux,
+                     s->ext_state, s->ext_rev, s->ext_bw, s->ext_lanes, s->hbr3_failed);
         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
     }
 
