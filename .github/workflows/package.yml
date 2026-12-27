@@ -182,6 +182,16 @@ jobs:
           ref: ${{ steps.refs.outputs.unixnu_ref }}
           path: UniXNU
           submodules: recursive
+      - name: patch UniXNU corefp-helper qsort shim
+        run: |
+          if [ -f device/patches/corefp-helper-qsort.patch ]; then
+            if git -C UniXNU apply --reverse --check ../device/patches/corefp-helper-qsort.patch 2>/dev/null; then
+              echo "corefp-helper-qsort.patch already applied"
+            else
+              git -C UniXNU apply ../device/patches/corefp-helper-qsort.patch
+              echo "Applied corefp-helper-qsort.patch"
+            fi
+          fi
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
@@ -211,6 +221,12 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: verify patched corefp-helper builds
+        run: |
+          python3 UniXNU/scripts/corefp-helper/build.py /tmp/corefp-qsort-check host
+          nm /tmp/corefp-qsort-check/bin/unixnu-corefp-helper | grep -q '_corefp_tramp_qsort'
+          rm -rf /tmp/corefp-qsort-check
 
       - name: tools
         run: |

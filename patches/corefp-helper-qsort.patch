@@ -1,0 +1,91 @@
+--- a/scripts/corefp-helper/bionic_shim.c
++++ b/scripts/corefp-helper/bionic_shim.c
+@@ -2481,6 +2481,64 @@
+ 
+ void corefp_shim___cxa_finalize(void *dso_handle) {
+     (void)dso_handle;
++}
++
++static void corefp_qsort_swap(unsigned char *a, unsigned char *b, size_t size) {
++    for (size_t i = 0; i < size; ++i) {
++        unsigned char tmp = a[i];
++        a[i] = b[i];
++        b[i] = tmp;
++    }
++}
++
++static int corefp_qsort_cmp(int (*compar)(const void *, const void *), const void *a, const void *b) {
++    return (int)(int32_t)corefp_x18_call2((void *)(uintptr_t)compar, (uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b);
++}
++
++void corefp_shim_qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *)) {
++    if (!base || !compar || nmemb < 2 || size == 0) {
++        return;
++    }
++    unsigned char *arr = (unsigned char *)base;
++    /* Iterative in-place heapsort: zero recursion, zero heap alloc, reentrant and x18-safe. */
++    for (size_t start = nmemb / 2; start > 0; --start) {
++        size_t root = start - 1;
++        for (;;) {
++            if (root >= nmemb / 2) {
++                break;
++            }
++            size_t child = root * 2 + 1;
++            if (child + 1 < nmemb &&
++                corefp_qsort_cmp(compar, arr + child * size, arr + (child + 1) * size) < 0) {
++                child += 1;
++            }
++            if (corefp_qsort_cmp(compar, arr + root * size, arr + child * size) >= 0) {
++                break;
++            }
++            corefp_qsort_swap(arr + root * size, arr + child * size, size);
++            root = child;
++        }
++    }
++    for (size_t end = nmemb; end > 1; --end) {
++        size_t last = end - 1;
++        corefp_qsort_swap(arr, arr + last * size, size);
++        size_t root = 0;
++        for (;;) {
++            if (root >= last / 2) {
++                break;
++            }
++            size_t child = root * 2 + 1;
++            if (child + 1 < last &&
++                corefp_qsort_cmp(compar, arr + child * size, arr + (child + 1) * size) < 0) {
++                child += 1;
++            }
++            if (corefp_qsort_cmp(compar, arr + root * size, arr + child * size) >= 0) {
++                break;
++            }
++            corefp_qsort_swap(arr + root * size, arr + child * size, size);
++            root = child;
++        }
++    }
+ }
+ 
+ uint64_t corefp_shim_test_observe_x18(void) {
+@@ -2640,6 +2698,7 @@
+ DECL_TRAMP(__register_atfork);
+ DECL_TRAMP(__cxa_atexit);
+ DECL_TRAMP(__cxa_finalize);
++DECL_TRAMP(qsort);
+ DECL_TRAMP(test_observe_x18);
+ 
+ #undef DECL_TRAMP
+@@ -2807,6 +2866,7 @@
+         SHIM_FN(__register_atfork),
+         SHIM_FN(__cxa_atexit),
+         SHIM_FN(__cxa_finalize),
++        SHIM_FN(qsort),
+         { "unixnu_test_observe_x18", (void *)(uintptr_t)corefp_tramp_test_observe_x18 },
+     };
+ 
+--- a/scripts/corefp-helper/x18_trampoline.S
++++ b/scripts/corefp-helper/x18_trampoline.S
+@@ -340,4 +340,5 @@
+ COREFP_SHIM_TRAMP corefp_tramp___register_atfork,         corefp_shim___register_atfork
+ COREFP_SHIM_TRAMP corefp_tramp___cxa_atexit,              corefp_shim___cxa_atexit
+ COREFP_SHIM_TRAMP corefp_tramp___cxa_finalize,            corefp_shim___cxa_finalize
++COREFP_SHIM_TRAMP corefp_tramp_qsort,                     corefp_shim_qsort
+ COREFP_SHIM_TRAMP corefp_tramp_test_observe_x18,          corefp_shim_test_observe_x18
