@@ -108,17 +108,17 @@ static void test_lifecycle_and_guards(void)
     init_flash(&f);
     struct st_bus bus = { &f, fake_read, fake_write };
     struct st_survey s;
-    st_survey(&bus, &s);
+    st_run_survey(&bus, &s);
     CHECK(s.identity && s.is_flash && s.four_ch && s.complete);
     CHECK(st_write_refusal(&s, 12, 0) == NULL);
     CHECK(st_write_refusal(&s, 12, 1) != NULL);
 
     /* Refuse if channel 1 is already active. */
     f.reg[ST_REG_CHAN_EN] = 0x02u;
-    st_survey(&bus, &s);
+    st_run_survey(&bus, &s);
     CHECK(st_write_refusal(&s, 12, 0) != NULL);
     f.reg[ST_REG_CHAN_EN] = 0x00u;
-    st_survey(&bus, &s);
+    st_run_survey(&bus, &s);
 
     struct st_state st;
     st_init(&st, &bus);

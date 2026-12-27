@@ -255,7 +255,7 @@ void ShengTorch::run()
 
     st_bus roBus = { &gHw, busRead, nullptr };
     st_survey s = {};
-    st_survey(&roBus, &s);
+    st_run_survey(&roBus, &s);
     native_torch_stats[3] = (int32_t)((uint32_t)s.revision | ((uint32_t)s.type << 8) | ((uint32_t)s.subtype << 16));
     const char *refusal = st_write_refusal(&s, found.apid, found.owner);
     snprintf(gSurveyText, sizeof(gSurveyText),

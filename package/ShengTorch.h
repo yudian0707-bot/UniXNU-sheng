@@ -309,7 +309,7 @@ static inline int st_put(struct st_state *st, struct st_step *r,
     return 1;
 }
 
-static inline void st_survey(const struct st_bus *bus, struct st_survey *s)
+static inline void st_run_survey(const struct st_bus *bus, struct st_survey *s)
 {
     for (size_t i = 0; i < sizeof(*s); ++i) ((uint8_t *)s)[i] = 0u;
     if (!bus || !bus->read) return;

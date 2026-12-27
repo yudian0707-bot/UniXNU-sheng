@@ -59,9 +59,9 @@ class ShengTelemetry : public IOService {
         uint32_t minSpeedPct = 100u;
         bool haveRatio = false;
         for (unsigned d = 0; d < 3u; ++d) {
-            const uint32_t cur = &native_cpufreq_cur_khz ? __atomic_load_n(&native_cpufreq_cur_khz[d], __ATOMIC_ACQUIRE) : 0u;
-            const uint32_t mx  = &native_cpufreq_max_khz ? __atomic_load_n(&native_cpufreq_max_khz[d], __ATOMIC_ACQUIRE) : 0u;
-            const uint32_t cap = &native_cpufreq_cap_khz ? __atomic_load_n(&native_cpufreq_cap_khz[d], __ATOMIC_ACQUIRE) : 0u;
+            const uint32_t cur = &native_cpufreq_cur_khz[0] ? __atomic_load_n(&native_cpufreq_cur_khz[d], __ATOMIC_ACQUIRE) : 0u;
+            const uint32_t mx  = &native_cpufreq_max_khz[0] ? __atomic_load_n(&native_cpufreq_max_khz[d], __ATOMIC_ACQUIRE) : 0u;
+            const uint32_t cap = &native_cpufreq_cap_khz[0] ? __atomic_load_n(&native_cpufreq_cap_khz[d], __ATOMIC_ACQUIRE) : 0u;
             if (cur) setU32(kCurKeys[d], cur);
             if (mx)  setU32(kMaxKeys[d], mx);
             if (cap) setU32(kCapKeys[d], cap);
@@ -73,7 +73,7 @@ class ShengTelemetry : public IOService {
                 }
             }
         }
-        if (&native_thermal_info && __atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE) == 2u && &native_thermal_now) {
+        if (&native_thermal_info[0] && __atomic_load_n(&native_thermal_info[0], __ATOMIC_ACQUIRE) == 2u && &native_thermal_now[0]) {
             int32_t hotCpu = THERMAL_NONE;
             for (unsigned g = THERMAL_GROUP_CPU_D0; g <= THERMAL_GROUP_CPUSS; ++g) {
                 const int32_t v = __atomic_load_n(&native_thermal_now[g], __ATOMIC_ACQUIRE);
