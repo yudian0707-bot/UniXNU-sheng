@@ -1080,20 +1080,6 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     IOLockUnlock(st->lock);
 }
 
-extern "C" bool sheng_display_standby_mmio_ready(void) {
-    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !__atomic_load_n(&st->active, __ATOMIC_ACQUIRE)) return true;
-    if (__atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) != SHENG_DISP_STATE_AWAKE ||
-        __atomic_load_n(&st->wantOff, __ATOMIC_ACQUIRE) ||
-        !st->dispCc.va) {
-        return false;
-    }
-    const uint32_t gdsc = rd32(st->dispCc.va, SHENG_DISP_CC_MDSS_GDSC);
-    const uint32_t ahb = rd32(st->dispCc.va, SHENG_DISP_CC_AHB_CBCR);
-    return sheng_disp_mmio_clocks_ready(gdsc, ahb) != 0;
-}
-
 extern "C" void sheng_display_standby_wake_async(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return;
