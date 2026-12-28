@@ -434,7 +434,7 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, tomllib
+          import hashlib, json, os, pathlib, re, shutil, struct, subprocess, sys, tarfile, tempfile, tomllib
 
           work = pathlib.Path(os.environ['WORK_DIR']).resolve()
           core = pathlib.Path('UniXNU').resolve()
@@ -450,6 +450,40 @@ jobs:
           payload_size = payload_in.stat().st_size
           if not payload_size or payload_size % 512:
               raise SystemExit(f'Invalid FAT payload size: {payload_size}')
+
+          def macho_cdhash(path):
+              data = pathlib.Path(path).read_bytes()
+              magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<8I', data, 0)
+              if magic != 0xfeedfacf:
+                  raise SystemExit(f'{path}: expected 64-bit thin Mach-O, got {hex(magic)}')
+              off = 32
+              sig = None
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack_from('<II', data, off)
+                  if cmd == 0x1d:
+                      sig = struct.unpack_from('<II', data, off + 8)
+                      break
+                  off += cmdsize
+              if not sig:
+                  raise SystemExit(f'{path}: missing LC_CODE_SIGNATURE')
+              sb = data[sig[0]:sig[0] + sig[1]]
+              sb_magic, _, sb_count = struct.unpack_from('>III', sb, 0)
+              if sb_magic != 0xfade0cc0:
+                  raise SystemExit(f'{path}: bad SuperBlob magic {hex(sb_magic)}')
+              best = None
+              for i in range(sb_count):
+                  btype, boff = struct.unpack_from('>II', sb, 12 + i * 8)
+                  if btype == 0 or (0x1000 <= btype < 0x1005):
+                      cmagic, clen, _, _, _, _, _, _, _, _, hash_type = struct.unpack_from('>IIIIIIIIIbb', sb, boff)
+                      if cmagic == 0xfade0c02:
+                          cd = sb[boff:boff + clen]
+                          if hash_type == 2:
+                              return hashlib.sha256(cd).hexdigest()[:40]
+                          if best is None and hash_type == 1:
+                              best = hashlib.sha1(cd).hexdigest()
+              if not best:
+                  raise SystemExit(f'{path}: no SHA-256/SHA-1 CodeDirectory found')
+              return best
 
           def add_kernel_arg(text, arg):
               key = arg.split('=', 1)[0]
@@ -533,13 +567,14 @@ jobs:
 
               cdhashes = []
               for macho in (exe, dylib):
-                  proc = subprocess.run(['codesign', '-dvv', str(macho)], capture_output=True, text=True, check=False)
+                  h = macho_cdhash(macho)
+                  proc = subprocess.run(['codesign', '-dvvv', str(macho)], capture_output=True, text=True, check=False)
                   combined = (proc.stdout or '') + (proc.stderr or '')
                   m = re.search(r'^CDHash=([0-9a-fA-F]{40})$', combined, re.MULTILINE)
-                  if not m:
-                      raise SystemExit(f'Failed to read 20-byte CDHash from {macho}:\n{combined}')
-                  print(f'CDHash {macho.name}: {m.group(1).lower()}')
-                  cdhashes.append(m.group(1).lower())
+                  if m and m.group(1).lower() != h:
+                      raise SystemExit(f'CDHash mismatch for {macho}: codesign={m.group(1).lower()} parsed={h}')
+                  print(f'CDHash {macho.name}: {h}')
+                  cdhashes.append(h)
 
               subprocess.run(
                   [sys.executable, str(core / 'scripts/trust-append-module.py'),
