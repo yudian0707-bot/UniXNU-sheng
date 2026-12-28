@@ -192,6 +192,14 @@ jobs:
               echo "Applied corefp-helper-qsort.patch"
             fi
           fi
+          if [ -f device/patches/adt-arm-io-vmapple.patch ]; then
+            if git -C UniXNU apply --reverse --check ../device/patches/adt-arm-io-vmapple.patch 2>/dev/null; then
+              echo "adt-arm-io-vmapple.patch already applied"
+            else
+              git -C UniXNU apply ../device/patches/adt-arm-io-vmapple.patch
+              echo "Applied adt-arm-io-vmapple.patch"
+            fi
+          fi
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
