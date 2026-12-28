@@ -79,6 +79,9 @@ extern "C" {
 #include "NativeAdrenoPwrup.h"
 #include "NativeAdrenoA740HwInit.h"
 #include "NativeGpuPerfCounters.h"
+#ifdef SHENG_TURNIP_GPU
+#include "TurnipGpuBridge.h"
+#endif
 extern "C" bool native_adreno_preempt_stats(uint32_t *) __attribute__((weak_import));
 #include "AdrenoPM4.h"
 // Weak: an image that does not link NativeAdreno reports "nolink" instead of failing to link.
@@ -1052,7 +1055,7 @@ void zapEnd() {
     native_gpu_zap_free[1] = &vm_page_free_count ? vm_page_free_count : 0;
     zapRow();
 }
-void zapAndSecure() {
+bool zapLoadAndAuth() {
     int32_t *z = native_gpu_zap;
     native_gpu_zap_free[0] = native_gpu_zap_free[1] = &vm_page_free_count ? vm_page_free_count : 0;
     z[0] = 1; zapRow();
@@ -1060,15 +1063,15 @@ void zapAndSecure() {
     const uint64_t size = fw ? native_adreno_zap_image_size : 0;
     // mdt_header_valid: ELF32 magic, 32-byte program headers inside the file; qcom_mdt_read_metadata: >= 2 headers, the
     // first not PT_LOAD, a hash segment (p_flags type 2 in bits 24..26).
-    if (size < 52 || fw[0] != 0x7f || fw[1] != 'E' || fw[2] != 'L' || fw[3] != 'F' || fw[4] != 1) {z[0] = -1; zapRow(); return;}
+    if (size < 52 || fw[0] != 0x7f || fw[1] != 'E' || fw[2] != 'L' || fw[3] != 'F' || fw[4] != 1) {z[0] = -1; zapRow(); return false;}
     const uint32_t phoff = rd32le(fw + 28);
     const unsigned phent = rd16le(fw + 42), phnum = rd16le(fw + 44);
-    if (phent != 32 || phnum < 2 || phnum > 16 || phoff + uint64_t(phnum) * 32 > size) {z[0] = -2; zapRow(); return;}
+    if (phent != 32 || phnum < 2 || phnum > 16 || phoff + uint64_t(phnum) * 32 > size) {z[0] = -2; zapRow(); return false;}
     auto ph = [&](unsigned i, unsigned field) {return rd32le(fw + phoff + i * 32 + field * 4);};   // type off va pa filesz memsz flags
-    if (ph(0, 0) == 1) {z[0] = -3; zapRow(); return;}
+    if (ph(0, 0) == 1) {z[0] = -3; zapRow(); return false;}
     unsigned hash = 0;
     for (unsigned i = 1; i < phnum && !hash; ++i) if (((ph(i, 6) >> 24) & 7) == 2) hash = i;
-    if (!hash) {z[0] = -4; zapRow(); return;}
+    if (!hash) {z[0] = -4; zapRow(); return false;}
     uint64_t lo = ~0ull, hi = 0;
     bool relocate = false;
     for (unsigned i = 0; i < phnum; ++i) {
@@ -1078,29 +1081,29 @@ void zapAndSecure() {
         const uint64_t end = (uint64_t(ph(i, 3)) + ph(i, 5) + 0xfff) & ~0xfffull;
         hi = hi > end ? hi : end;
     }
-    if (lo >= hi || hi - lo > kZapBytes) {z[0] = -5; zapRow(); return;}
+    if (lo >= hi || hi - lo > kZapBytes) {z[0] = -5; zapRow(); return false;}
     const uint64_t ehdr = ph(0, 4), hashBytes = ph(hash, 4), hashOff = ph(hash, 1);
-    if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {z[0] = -6; zapRow(); return;}
+    if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {z[0] = -6; zapRow(); return false;}
     // Metadata: physically contiguous, PAGE_SIZE aligned, pushed to the point of coherency (Linux: dma_alloc_coherent).
     z[0] = 2; zapRow();
     const size_t metaBytes = size_t((ehdr + hashBytes + uint64_t(PAGE_SIZE) - 1u) & ~(uint64_t(PAGE_SIZE) - 1u));
-    if (gZapMetadata.allocate(metaBytes, 40, true, metaBytes) || gZapMetadata.spanCount() != 1) {z[0] = -7; zapRow(); return;}
+    if (gZapMetadata.allocate(metaBytes, 40, true, metaBytes) || gZapMetadata.spanCount() != 1) {z[0] = -7; zapRow(); return false;}
     uint8_t *meta = static_cast<uint8_t *>(gZapMetadata.mapping());
     for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
     for (uint64_t i = 0; i < hashBytes; ++i) meta[ehdr + i] = fw[hashOff + i];
-    if (gZapMetadata.publishForDevice(0, metaBytes, true)) {z[0] = -8; zapRow(); return;}
+    if (gZapMetadata.publishForDevice(0, metaBytes, true)) {z[0] = -8; zapRow(); return false;}
     // qcom_scm_pas_init_image: ARGS(2, VAL, RW).
     z[0] = 3; zapRow();
     ScmRes r = scmCall(kScmPil(0x01), 2 | (2u << 6), kGpuPasId, gZapMetadata.spans()[0].physical, 0);
     z[1] = int32_t(r.a0 ? r.a0 : int64_t(r.a1)); native_gpu_zap_cost[0] = (r.ms & 0xffff) | (r.resumes << 16);
-    if (r.a0 || r.a1 || zapLimit() < 2) {zapEnd(); return;}
+    if (r.a0 || r.a1 || zapLimit() < 2) {zapEnd(); return false;}
     if (!relocate) z[3] = -99;   // m-99: no relocatable segment, so mem_setup was not called
     if (relocate) {
         // qcom_scm_pas_mem_setup: ARGS(3).
         z[0] = 4; zapRow();
         r = scmCall(kScmPil(0x02), 3, kGpuPasId, kZapPhys, hi - lo);
         z[3] = int32_t(r.a0 ? r.a0 : int64_t(r.a1)); native_gpu_zap_cost[1] = (r.ms & 0xffff) | (r.resumes << 16);
-        if (r.a0 || r.a1) {zapEnd(); return;}
+        if (r.a0 || r.a1) {zapEnd(); return false;}
     }
     // qcom_mdt_load_no_init into the reserved region (relocatable: offsets from the lowest segment address).
     z[0] = 5; zapRow();
@@ -1110,24 +1113,29 @@ void zapAndSecure() {
         IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys - zapPageOff, zapMapSize);
         OSSharedPtr<IOMemoryMap> map;
         if (m) {map = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain); m->release();}
-        if (!map) {z[0] = -9; zapRow(); return;}
+        if (!map) {z[0] = -9; zapRow(); return false;}
         volatile uint8_t *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + zapPageOff);
         const uint64_t base = relocate ? lo : kZapPhys;
         for (unsigned i = 0; i < phnum; ++i) {
             if (ph(i, 0) != 1 || ((ph(i, 6) >> 24) & 7) == 2 || !ph(i, 5)) continue;
             const uint64_t at = uint64_t(ph(i, 3)) - base, file = ph(i, 4), mem = ph(i, 5), off = ph(i, 1);
-            if (ph(i, 3) < base || at + mem > kZapBytes || file > mem || off + file > size) {z[0] = -10; zapRow(); return;}
+            if (ph(i, 3) < base || at + mem > kZapBytes || file > mem || off + file > size) {z[0] = -10; zapRow(); return false;}
             for (uint64_t b = 0; b < file; ++b) region[at + b] = fw[off + b];
             for (uint64_t b = file; b < mem; ++b) region[at + b] = 0;
         }
         __asm__ volatile("dsb sy" ::: "memory");
     }   // the CPU view is gone before TZ takes the region
-    if (zapLimit() < 3) {zapEnd(); return;}
+    if (zapLimit() < 3) {zapEnd(); return false;}
     // qcom_scm_pas_auth_and_reset: ARGS(1).
     z[0] = 6; zapRow();
     r = scmCall(kScmPil(0x05), 1, kGpuPasId, 0, 0);
     z[5] = int32_t(r.a0 ? r.a0 : int64_t(r.a1)); native_gpu_zap_cost[2] = (r.ms & 0xffff) | (r.resumes << 16);
-    if (r.a0 || r.a1 || zapLimit() < 4) {zapEnd(); return;}
+    if (r.a0 || r.a1 || zapLimit() < 4) {zapEnd(); return false;}
+    return true;
+}
+void zapAndSecure() {
+    if (!zapLoadAndAuth()) return;
+    int32_t *z = native_gpu_zap;
     // hw_init after a successful zap load: CP_SET_SECURE_MODE (0x66) 0, then idle.
     z[0] = 7; zapRow();
     uint32_t words[2] = {};
@@ -1244,6 +1252,9 @@ static void recordFaultIrqBlocked(uint32_t sentinel) {
     if (gFaultLogCall) thread_call_enter(gFaultLogCall);
 }
 bool ringPendingNoMmio() {
+#ifdef SHENG_TURNIP_GPU
+    if (sheng_turnip_gpu_active()) return sheng_turnip_gpu_ring_pending();
+#endif
     const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
     if (m0 && (m0[0] != gRing.writePointer() || m0[1] != gRing.lastSubmitted())) return true;
     if (gPreemptWanted) {
@@ -2336,7 +2347,7 @@ void gpuConfigureLlcc(bool restarting) {
 }
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
-void gpuHwInit(bool restarting = false) {
+void gpuHwInit(bool restarting = false, uint64_t sqeIova = 0) {
     gpuWr(A740_GBIF_HALT, 0); (void)gpuRd(A740_GBIF_HALT);
     gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);
     gpuWr(A740_RBBM_SECVID_TSB_CNTL, 0);
@@ -2388,7 +2399,7 @@ void gpuHwInit(bool restarting = false) {
     gpuConfigureLlcc(restarting);
     // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29. Nothing services the GPU interrupt yet; status is polled.
     gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2);
-    gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
+    gpuWr64(A740_CP_SQE_INSTR_BASE, sqeIova ? sqeIova : gGpuBuffers[0].iova);
 }
 // The GPU restart after a hang (NativeAdrenoSubmit::recover, under the publish lock).
 // When live GMU firmware runs with IFPC or ACD (gpu-ifpc=1 or gpu-acd=1), ShengGmu has no GMU
@@ -2567,6 +2578,32 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     return kIOReturnSuccess;
 }
 void gpuStart() {
+#ifdef SHENG_TURNIP_GPU
+    if (bootArg("gpu-turnip", 0) == 1) {
+        if (!gSmmuMap) {setRow(6, "T nosmmu"); return;}
+        const ShengTurnipBoardOps ops{
+            reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
+            kSmmuWindow,
+            gpuRd,
+            gpuWr,
+            gpuWr64,
+            gmuWr,
+            [](uint32_t dword, uint32_t *out) -> int { return gmuRdAt(nullptr, dword, out); },
+            gpuSetActlr,
+            gpuHwInit,
+            zapLoadAndAuth,
+            setRow,
+            nullptr,
+            startGpuDcvs,
+            &native_adreno_sqe_firmware_image_size ? native_adreno_sqe_firmware_image : nullptr,
+            &native_adreno_sqe_firmware_image_size ? native_adreno_sqe_firmware_image_size : 0,
+        };
+        if (sheng_turnip_gpu_start(&ops)) {
+            __atomic_store_n(&gGpuUserPublished, 1u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+#endif
     char row[64];
     uint32_t *c = native_gpu_cp;
     if (!NativeAdrenoGpuContextBringup || !NativeAdrenoGpuContextBuffers || !gSmmuMap) {setRow(6, "Q nolink"); return;}
@@ -2950,6 +2987,9 @@ void gpuDcvsThread(void *, wait_result_t) {
     };
     uint32_t hidCount = hidActivity();
     auto gpuSubmits = []() -> uint32_t {
+#ifdef SHENG_TURNIP_GPU
+        if (sheng_turnip_gpu_active()) return sheng_turnip_gpu_submit_count();
+#endif
         if (&native_adreno_submit_count) return native_adreno_submit_count();
         if (!&native_adreno_method_stats) return 0;
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];

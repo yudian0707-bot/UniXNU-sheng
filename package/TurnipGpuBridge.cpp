@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Board bridge connecting UniXNU-sheng (SM8550 / Adreno 740, 16 KiB CPU / 4 KiB GPU hybrid)
+// to TurnipMetal/kernel/ behind opt-in boot-arg gpu-turnip=1.
+#include "TurnipGpuBridge.h"
+#include "GpuDevice.h"
+#include "GpuUserClient.h"
+#include "A740Regs.h"
+#include "A740Rings.h"
+#include "ArmSmmu4KMmio.h"
+#include "ArmSmmu4KProgram.h"
+#include "ArmSmmu4KStreams.h"
+#include "NativeAdrenoPwrup.h"
+#include "GpuIfpc.h"
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSSymbol.h>
+#include <mach/kmod.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+
+extern "C" {
+extern kmod_info_t g_kernel_kmod_info;
+void turnip_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_TurnipAccelerator.cpp");
+IOService *turnip_accelerator_allocate(void);
+unsigned turnip_accelerator_instance_size(void);
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                           uint32_t *readback, uint64_t *router) __attribute__((weak));
+IOService *native_adreno_published_service(void) __attribute__((weak));
+}
+
+SYSCTL_DECL(_machdep);
+
+namespace {
+// Verified A740 register dword offsets from Adreno740/NativeAdrenoA740HwInit.h.
+// NOTE: A740_CP_RB_RPTR_ADDR_BV in A740Regs.h is 0x0808 which is actually CP_SQE_CNTL on A740!
+// The real CP_BV_RB_RPTR_ADDR on A740 is 0x00a98.
+constexpr uint32_t kRegRbbmStatus = 0x00210u;
+constexpr uint32_t kRegRbbmInt0Status = 0x00201u;
+constexpr uint32_t kRegRbbmIntClearCmd = 0x00037u;
+constexpr uint32_t kRegRbbmInt0Mask = 0x00038u;
+constexpr uint32_t kRegCpSqeCntl = 0x00808u;
+constexpr uint32_t kRegCpHwFault = 0x00821u;
+constexpr uint32_t kRegCpBvRbRptrAddr = 0x00a98u;
+constexpr uint32_t kIrqMask = 0x33d283c2u;
+constexpr uint32_t kFaultIrqMask =
+    (1u << 1) | (1u << 6) | (1u << 7) | (1u << 9) |
+    (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29);
+
+constexpr unsigned kGpuBank = 0u;
+constexpr unsigned kGpuAsid = 2u;
+constexpr uint32_t kGpuSpiIntid = 332u;
+
+// Fixed kernel IOVAs below 512 MiB (0x20000000), clear of GMEM 0x1000000..0x12fffff.
+constexpr uint64_t kZeroPageIova = 0x0ULL;
+constexpr size_t kZeroPageBytes = 0x10000u;
+constexpr uint64_t kSqeIova = 0x100000ULL;
+constexpr size_t kSqeBytes = 0x13000u;
+constexpr uint64_t kPwrupIova = 0x301000ULL;
+constexpr uint64_t kScratchIova = 0x302000ULL;
+constexpr uint64_t kSmmuInfoIova = 0x2000000ULL;
+constexpr uint64_t kPostambleIova = 0x2001000ULL;
+constexpr uint64_t kRingIovaBase = 0x2100000ULL;
+constexpr uint64_t kMemptrsIovaBase = 0x2180000ULL;
+constexpr uint64_t kRecordIovaBase = 0x3000000ULL;
+constexpr uint64_t kRecordIovaStride = 0x500000ULL;
+constexpr uint64_t kPoolStart = 0x20000000ULL;
+
+constexpr uint64_t kGpuBudgetBytes = 6ULL << 30;
+constexpr uint64_t kRenderReserveBytes = 256ULL << 20;
+
+ShengTurnipBoardOps gOps{};
+ArmSmmu4KMmio gSmmuMmio{};
+ArmSmmu4KIo gSmmuIo{};
+ArmSmmu4KStreamState gStreamState{};
+uint64_t gContextOffset = 0u;
+uint64_t gSmmuRoot = 0u;
+unsigned gOasBits = 0u;
+
+GpuSpace gTurnipSpace;
+A740Rings gTurnipRings;
+GpuDevice gTurnipDevice;
+
+GpuMemory gZeroMem, gSqeMem, gPwrupMem, gScratchMem, gSmmuInfoMem, gPostambleMem;
+GpuMemory gRingMem[GpuRings::Count], gMemptrsMem[GpuRings::Count], gRecordMem[GpuRings::Count];
+GpuRange gZeroRange, gSqeRange, gPwrupRange, gScratchRange, gSmmuInfoRange, gPostambleRange;
+GpuRange gRingRange[GpuRings::Count], gMemptrsRange[GpuRings::Count], gRecordRange[GpuRings::Count];
+
+thread_call_t gRetireCall = nullptr;
+thread_call_t gFaultCall = nullptr;
+volatile uint32_t gTurnipActive = 0u;
+volatile uint32_t gTurnipReady = 0u;
+volatile uint32_t gTurnipIrqAttached = 0u;
+volatile uint32_t gTurnipIrqCount = 0u;
+volatile uint32_t gTurnipIrqEmpty = 0u;
+volatile uint32_t gTurnipSubmits = 0u;
+volatile uint32_t gFaultCount = 0u;
+volatile uint32_t gLastFaultStatus = 0u;
+volatile uint32_t gLastFaultFsr = 0u;
+volatile uint64_t gLastFaultFar = 0u;
+
+void (*volatile gDisplayWakeCb)(void *) = nullptr;
+void *volatile gDisplayWakeCtx = nullptr;
+
+static inline unsigned widthBits(unsigned code)
+{
+    static const uint8_t table[16] = {32, 36, 40, 42, 44, 48};
+    return code < 6u ? table[code] : 0u;
+}
+
+uint64_t readAlwaysOnCounter()
+{
+    uint32_t hi1 = 0u, lo = 0u, hi2 = 0u;
+    for (unsigned i = 0; i < 8u; ++i) {
+        hi1 = gOps.gpuRd(A740_CP_ALWAYS_ON_COUNTER + 1u);
+        lo = gOps.gpuRd(A740_CP_ALWAYS_ON_COUNTER);
+        hi2 = gOps.gpuRd(A740_CP_ALWAYS_ON_COUNTER + 1u);
+        if (hi1 == hi2) break;
+    }
+    return (uint64_t(hi1) << 32) | lo;
+}
+
+bool readSmmuFault(uint32_t *fsr, uint64_t *far, uint32_t *fsynr)
+{
+    if (!gContextOffset || !gSmmuIo.read32) return false;
+    uint32_t rFsr = 0u, rLo = 0u, rHi = 0u, rFsynr = 0u;
+    if (gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset) + 0x58u, &rFsr) ||
+        gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset) + 0x60u, &rLo) ||
+        gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset) + 0x64u, &rHi) ||
+        gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset) + 0x68u, &rFsynr)) {
+        return false;
+    }
+    if (fsr) *fsr = rFsr;
+    if (far) *far = (uint64_t(rHi) << 32) | rLo;
+    if (fsynr) *fsynr = rFsynr;
+    return true;
+}
+
+IOReturn walkerFlush(void *, uint64_t iova, uint64_t bytes)
+{
+    if (!gContextOffset) return kIOReturnNotReady;
+    ArmSmmu4KProgramResult res{};
+    if (bytes && !((iova | bytes) & (GpuPageSize - 1u)) && (bytes / GpuPageSize) <= ArmSmmu4KTlbPageLimit) {
+        const ArmSmmu4KRange range{iova, 0u, bytes, 0u, 0u, 0u};
+        return ArmSmmu4KSyncContextTlbPages(&gSmmuIo, gContextOffset, kGpuAsid, &range, 1u, 1000u, &res) == ArmSmmu4KSuccess
+            ? kIOReturnSuccess : kIOReturnIOError;
+    }
+    return ArmSmmu4KSyncContextTlb(&gSmmuIo, gContextOffset, kGpuAsid, 0u, 1000u, &res) == ArmSmmu4KSuccess
+        ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+bool walkerStill(void *) { return false; }
+
+IOReturn walkerSettle(void *)
+{
+    if (!gContextOffset) return kIOReturnNotReady;
+    ArmSmmu4KProgramResult res{};
+    return ArmSmmu4KSyncContextTlb(&gSmmuIo, gContextOffset, kGpuAsid, 0u, 1000u, &res) == ArmSmmu4KSuccess
+        ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+void walkerFault(void *)
+{
+    if (!gContextOffset || !gSmmuIo.read32 || !gSmmuIo.write32) return;
+    uint32_t sctlr = 0u;
+    if (!gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset), &sctlr)) {
+        (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset), sctlr & ~1u);
+        (void)gSmmuIo.barrier(gSmmuIo.cookie);
+    }
+}
+
+IOReturn walkerDiscard(void *, uint64_t) { return kIOReturnUnsupported; }
+
+IOReturn powerAcquire(void *) { return kIOReturnSuccess; }
+void powerRelease(void *) {}
+bool powerAwake(void *) { return true; }
+void powerPlaced(void *) { (void)__atomic_fetch_add(&gTurnipSubmits, 1u, __ATOMIC_RELAXED); }
+bool powerPolled(void *) { return __atomic_load_n(&gTurnipIrqAttached, __ATOMIC_ACQUIRE) == 0u; }
+void powerRingFailed(void *) { IOLog("TurnipGpu: ring failed\n"); }
+void powerLog(const char *line) { IOLog("TurnipGpu: %s\n", line ? line : ""); }
+
+int ringWrite32(void *, uint32_t reg, uint32_t value) { gOps.gpuWr(reg, value); return 0; }
+int ringRead32(void *, uint32_t reg, uint32_t *value) { *value = gOps.gpuRd(reg); return 0; }
+int ringBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); return 0; }
+int ringGmuWrite32(void *, uint32_t dword, uint32_t value) { gOps.gmuWr(dword, value); return 0; }
+int ringFenceStatus(void *, int clear, uint32_t *status)
+{
+    if (clear) gOps.gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+    return gOps.gmuRd(SHENG_GMU_REG_AHB_FENCE_STATUS, status);
+}
+void ringDelayUs(void *, uint32_t us) { IODelay(us); }
+
+IOReturn allocMapKernelBuf(GpuMemory &mem, GpuRange &range, uint64_t iova, size_t bytes,
+                           unsigned perms, bool contiguous)
+{
+    IOReturn status = mem.allocate(bytes, gOasBits, contiguous);
+    if (!status) status = mem.makeWriteCombined();
+    if (!status) status = gTurnipSpace.reserveAt(&range, iova, bytes);
+    if (!status) status = gTurnipSpace.map(&range, mem, {perms, false});
+    return status;
+}
+
+bool waitDesktopFence(uint32_t target, unsigned timeoutMs)
+{
+    for (unsigned i = 0; i < timeoutMs * 20u; ++i) {
+        if (int32_t(gTurnipRings[GpuRings::Desktop].completed() - target) >= 0) return true;
+        IODelay(50);
+    }
+    return false;
+}
+
+void turnipRetireWork(thread_call_param_t, thread_call_param_t)
+{
+    gTurnipDevice.retired();
+}
+
+void turnipFaultWork(thread_call_param_t, thread_call_param_t)
+{
+    const uint32_t cnt = __atomic_load_n(&gFaultCount, __ATOMIC_RELAXED);
+    const uint32_t st = __atomic_load_n(&gLastFaultStatus, __ATOMIC_RELAXED);
+    const uint32_t fsr = __atomic_load_n(&gLastFaultFsr, __ATOMIC_RELAXED);
+    const uint64_t far = __atomic_load_n(&gLastFaultFar, __ATOMIC_RELAXED);
+    const uint32_t rbbm = gOps.gpuRd(kRegRbbmStatus);
+    const uint32_t hwFault = gOps.gpuRd(kRegCpHwFault);
+    IOLog("TurnipGpu: fault #%u int=%x rbbm=%x cp_fault=%x fsr=%x far=%llx\n",
+          cnt, st, rbbm, hwFault, fsr, static_cast<unsigned long long>(far));
+    if (fsr & 0x7ffu) {
+        gTurnipDevice.faulted(far);
+        // Clear latched fault bits in CB0 FSR (write-1-to-clear).
+        if (gContextOffset && gSmmuIo.write32) {
+            (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x58u, fsr);
+            (void)gSmmuIo.barrier(gSmmuIo.cookie);
+        }
+    }
+}
+
+void turnipGpuIrq(void *)
+{
+    const uint32_t status = gOps.gpuRd(kRegRbbmInt0Status);
+    if (status) gOps.gpuWr(kRegRbbmIntClearCmd, status);
+    (void)__atomic_fetch_add(&gTurnipIrqCount, 1u, __ATOMIC_RELAXED);
+    if (status) {
+        __atomic_store_n(&gTurnipIrqEmpty, 0u, __ATOMIC_RELAXED);
+    } else if (__atomic_fetch_add(&gTurnipIrqEmpty, 1u, __ATOMIC_RELAXED) > 100000u) {
+        gOps.gpuWr(kRegRbbmInt0Mask, 0u);
+    }
+    if (status & kFaultIrqMask) {
+        const uint32_t n = __atomic_fetch_add(&gFaultCount, 1u, __ATOMIC_RELAXED) + 1u;
+        __atomic_store_n(&gLastFaultStatus, status, __ATOMIC_RELAXED);
+        uint32_t fsr = 0u, fsynr = 0u;
+        uint64_t far = 0u;
+        if (readSmmuFault(&fsr, &far, &fsynr)) {
+            __atomic_store_n(&gLastFaultFsr, fsr, __ATOMIC_RELAXED);
+            __atomic_store_n(&gLastFaultFar, far, __ATOMIC_RELAXED);
+        }
+        if (n >= 16u) {
+            gOps.gpuWr(kRegRbbmInt0Mask, kIrqMask & ~kFaultIrqMask);
+        }
+        if (gFaultCall) thread_call_enter(gFaultCall);
+    }
+    gTurnipDevice.completed();
+    if (gRetireCall) thread_call_enter(gRetireCall);
+    if (status & ((1u << 20) | (1u << 8))) {
+        void (*cb)(void *) = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
+        if (cb) cb(__atomic_load_n(&gDisplayWakeCtx, __ATOMIC_RELAXED));
+    }
+}
+
+void turnipTickThread(void *, wait_result_t)
+{
+    unsigned seconds = 0u;
+    for (;;) {
+        IOSleep(1000);
+        if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) continue;
+        gTurnipDevice.tick();
+        if (++seconds >= 60u) {
+            seconds = 0u;
+            const uint64_t gpu = readAlwaysOnCounter();
+            const uint64_t cpu = mach_absolute_time();
+            gTurnipDevice.setClock(gpu, cpu);
+        }
+    }
+}
+
+bool setOsDataU32(IOService *svc, const char *key, uint32_t value)
+{
+    OSData *data = OSData::withBytes(&value, sizeof(value));
+    if (!data) return false;
+    const bool ok = svc->setProperty(key, data);
+    data->release();
+    return ok;
+}
+
+extern "C" int shengTurnipSysctlHandler SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+    if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) return ENOENT;
+    char text[2048];
+    const size_t n = gTurnipDevice.describe(text, sizeof(text));
+    const size_t len = n < sizeof(text) ? n : sizeof(text) - 1u;
+    return SYSCTL_OUT(req, text, len + 1u);
+}
+
+} // namespace
+
+static const char d_sheng_turnip_gpu[] __attribute__((section("__DATA_CONST,__const"))) =
+    "TurnipMetal A740 GPU status";
+SYSCTL_PROC(_machdep, OID_AUTO, sheng_turnip_gpu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, shengTurnipSysctlHandler, "A", d_sheng_turnip_gpu);
+
+extern "C" {
+
+bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
+{
+    if (!ops || !ops->smmuBase || !ops->smmuBytes || !ops->gpuRd || !ops->gpuWr || !ops->gpuWr64 ||
+        !ops->gmuWr || !ops->gmuRd || !ops->setActlr || !ops->hwInit || !ops->setRow) {
+        return false;
+    }
+    if (!ops->sqeImage || ops->sqeBytes < 8u || ops->sqeBytes - 4u > kSqeBytes) {
+        ops->setRow(7, "T no sqe");
+        return false;
+    }
+    gOps = *ops;
+    __atomic_store_n(&gTurnipActive, 1u, __ATOMIC_RELEASE);
+    char row[64];
+
+    // 1. Bind SMMU MMIO and determine OAS/IAS.
+    gSmmuMmio = {reinterpret_cast<volatile unsigned char *>(const_cast<uint8_t *>(ops->smmuBase)), ops->smmuBytes};
+    if (ArmSmmu4KBindMmio(&gSmmuMmio, &gSmmuIo) != ArmSmmu4KSuccess) {
+        ops->setRow(6, "T smmu bind fail");
+        return false;
+    }
+    uint32_t id2 = 0u;
+    if (gSmmuIo.read32(gSmmuIo.cookie, 0x28u, &id2)) {
+        ops->setRow(6, "T smmu id2 fail");
+        return false;
+    }
+    unsigned oas = widthBits((id2 >> 4) & 0xfu);
+    if (oas > 40u) oas = 40u;
+    const unsigned ias = widthBits((id2 >> 8) & 0xfu);
+    if (!oas || ias < 38u) {
+        snprintf(row, sizeof(row), "T bad id2 o%u i%u", oas, ias);
+        ops->setRow(6, row);
+        IOLog("TurnipGpu: unsupported SMMU ID2 %#x (oas=%u ias=%u)\n", id2, oas, ias);
+        return false;
+    }
+    gOasBits = oas;
+    const unsigned spaceBits = ias > 39u ? 39u : ias;
+    const uint64_t spaceBytes = UINT64_C(1) << spaceBits;
+
+    // 2. Prepare GpuSpace (512 GiB on SM8550 -> fits GpuDevice::RenderAddresses = 64 GiB).
+    const GpuSpaceConfig spaceCfg{spaceBits, oas, spaceBytes, kPoolStart, spaceBytes};
+    IOReturn status = gTurnipSpace.prepare(spaceCfg, &gSmmuRoot);
+    if (status) {
+        snprintf(row, sizeof(row), "T space %x", unsigned(status));
+        ops->setRow(6, row);
+        return false;
+    }
+
+    // 3. Program SMMU Bank 0 (ASID 2) and attach SIDs 0/1 -> slots 0/1.
+    const ArmSmmu4KConfig lowerCfg{spaceBits, oas, gSmmuRoot, size_t(spaceBytes / GpuPageSize)};
+    const ArmSmmu4KResult lowerRes{gSmmuRoot, 0xff44ULL, 1u, 0u, 4u - (spaceBits - 12u + 8u) / 9u, 0u};
+    const ArmSmmu4KContextConfig ctxCfg{&lowerCfg, nullptr, &lowerRes, nullptr, 0u, id2, kGpuAsid, 1u, 0u, 0u, 0u};
+    ArmSmmu4KProgramResult progRes{};
+    const ArmSmmu4KStatus pSt = ArmSmmu4KProgramDisabledContext(&gSmmuIo, kGpuBank, &ctxCfg, 1000u, &progRes);
+    if (pSt != ArmSmmu4KSuccess) {
+        snprintf(row, sizeof(row), "T prog %u p%u", unsigned(pSt), progRes.phase);
+        ops->setRow(6, row);
+        return false;
+    }
+    gContextOffset = progRes.context_offset;
+    const ArmSmmu4KStream routes[2] = {{0u, 0u}, {1u, 1u}};
+    ArmSmmu4KStreamResult streamRes{};
+    const ArmSmmu4KStatus sSt = ArmSmmu4KAttachStreams(&gSmmuIo, &gStreamState, routes, 2u, kGpuBank, &ctxCfg, &streamRes);
+    if (sSt != ArmSmmu4KSuccess) {
+        snprintf(row, sizeof(row), "T route %u p%u", unsigned(sSt), streamRes.phase);
+        ops->setRow(6, row);
+        return false;
+    }
+    (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x4u, 0x301u);
+    (void)gSmmuIo.barrier(gSmmuIo.cookie);
+    ArmSmmu4KProgramResult actlrTlb{};
+    (void)ArmSmmu4KSyncContextTlb(&gSmmuIo, gContextOffset, kGpuAsid, 1u, 1000u, &actlrTlb);
+
+    const GpuWalker walker{nullptr, gSmmuRoot, walkerFlush, walkerStill, walkerSettle, walkerFault, walkerDiscard};
+    status = gTurnipSpace.attach(walker);
+    if (status) {
+        snprintf(row, sizeof(row), "T walker %x", unsigned(status));
+        ops->setRow(6, row);
+        return false;
+    }
+
+    // 4. Allocate and map fixed kernel buffers below 512 MiB (all contiguous=false to avoid OOM).
+    const unsigned rwPriv = ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged;
+    const unsigned rxPriv = ArmSmmu4KRead | ArmSmmu4KExecute | ArmSmmu4KPrivileged;
+    status = allocMapKernelBuf(gZeroMem, gZeroRange, kZeroPageIova, kZeroPageBytes, ArmSmmu4KRead, false);
+    if (!status) status = allocMapKernelBuf(gSqeMem, gSqeRange, kSqeIova, kSqeBytes, rxPriv, false);
+    if (!status) status = allocMapKernelBuf(gPwrupMem, gPwrupRange, kPwrupIova, GpuPageSize, rwPriv, false);
+    if (!status) status = allocMapKernelBuf(gScratchMem, gScratchRange, kScratchIova, GpuPageSize, rwPriv, false);
+    if (!status) status = allocMapKernelBuf(gSmmuInfoMem, gSmmuInfoRange, kSmmuInfoIova, GpuPageSize, rwPriv, false);
+    if (!status) status = allocMapKernelBuf(gPostambleMem, gPostambleRange, kPostambleIova, GpuPageSize, rwPriv, false);
+    for (unsigned r = 0; !status && r < GpuRings::Count; ++r) {
+        status = allocMapKernelBuf(gRingMem[r], gRingRange[r], kRingIovaBase + uint64_t(r) * A740_RING_BYTES,
+                                   A740_RING_BYTES, rwPriv, false);
+        if (!status)
+            status = allocMapKernelBuf(gMemptrsMem[r], gMemptrsRange[r], kMemptrsIovaBase + uint64_t(r) * GpuPageSize,
+                                       GpuPageSize, rwPriv, false);
+        if (!status)
+            status = allocMapKernelBuf(gRecordMem[r], gRecordRange[r], kRecordIovaBase + uint64_t(r) * kRecordIovaStride,
+                                       A740_PREEMPT_RECORD_BYTES, rwPriv, false);
+    }
+    if (status) {
+        snprintf(row, sizeof(row), "T kbuf %x", unsigned(status));
+        ops->setRow(7, row);
+        return false;
+    }
+
+    // 5. Copy SQE microcode (skip first dword) and verify readback.
+    volatile uint8_t *sqeCpu = static_cast<volatile uint8_t *>(gSqeMem.mapping());
+    for (uint64_t i = 4u; i < ops->sqeBytes; ++i) sqeCpu[i - 4u] = ops->sqeImage[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint64_t i = 4u; i < ops->sqeBytes; ++i) {
+        if (sqeCpu[i - 4u] != ops->sqeImage[i]) {
+            ops->setRow(7, "T sqe mismatch");
+            return false;
+        }
+    }
+
+    // 6. Initialize GPU hardware pointing CP_SQE_INSTR_BASE at kSqeIova.
+    ops->hwInit(false, kSqeIova);
+    ops->gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+    ops->gmuWr(SHENG_GMU_REG_AO_AHB_FENCE_CTRL, 0u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // 7. Build A740 power-up reglist (IFPC off). Enable GMEM save/restore BEFORE snapshotting
+    //    the 16 preemption registers so pwrup restores 0x8e50 = 1 rather than 0.
+    ops->gpuWr(A740_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    size_t pwrupWritten = 0u;
+    status = NativeAdrenoPwrupList::buildA740(ringRead32, nullptr, static_cast<uint8_t *>(gPwrupMem.mapping()),
+                                              GpuPageSize, &pwrupWritten);
+    if (status) {
+        snprintf(row, sizeof(row), "T pwrup %x", unsigned(status));
+        ops->setRow(7, row);
+        return false;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    // 8. Attach 4-ring A740 scheduler (include ASID 2 in TTBR0 bits [63:48]).
+    A740GpuBuffer bufs[A740BufferCount]{};
+    for (unsigned r = 0; r < GpuRings::Count; ++r) {
+        bufs[A740BufferRing + r] = {gRingRange[r].iova, A740_RING_BYTES, gRingMem[r].mapping()};
+        bufs[A740BufferMemptrs + r] = {gMemptrsRange[r].iova, GpuPageSize, gMemptrsMem[r].mapping()};
+        bufs[A740BufferRecord + r] = {gRecordRange[r].iova, A740_PREEMPT_RECORD_BYTES, gRecordMem[r].mapping()};
+    }
+    bufs[A740BufferSmmuInfo] = {kSmmuInfoIova, GpuPageSize, gSmmuInfoMem.mapping()};
+    bufs[A740BufferPostamble] = {kPostambleIova, GpuPageSize, gPostambleMem.mapping()};
+
+    const A740RingIo rio{
+        nullptr, ringWrite32, ringRead32, ringBarrier,
+        nullptr, ringGmuWrite32,
+        nullptr, ringFenceStatus,
+        ringDelayUs,
+        nullptr, nullptr, nullptr,
+        nullptr, nullptr
+    };
+    const uint64_t ttbr0 = (uint64_t(kGpuAsid) << 48) | gSmmuRoot;
+    status = gTurnipRings.attach(rio, bufs, ttbr0);
+    if (status) {
+        snprintf(row, sizeof(row), "T rings %x", unsigned(status));
+        ops->setRow(7, row);
+        return false;
+    }
+
+    ops->gpuWr64(A740_CP_RB_BASE, gRingRange[0].iova);
+    ops->gpuWr(A740_CP_RB_CNTL, a740RbCntl(A740_RING_BYTES));
+    ops->gpuWr64(A740_CP_RB_RPTR_ADDR, gMemptrsRange[0].iova);
+    ops->gpuWr64(kRegCpBvRbRptrAddr, gMemptrsRange[0].iova + A740_MEMPTRS_BV_RPTR);
+    ops->gpuWr(A740_CP_RB_RPTR, 0u);
+    ops->gpuWr(A740_CP_RB_WPTR, 0u);
+    ops->gpuWr(kRegCpSqeCntl, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    gTurnipRings.restart();
+
+    // 9. Submit A740 CP_ME_INIT (exact words from NativeAdrenoCpInit.cpp).
+    const uint32_t initWords[10] = {
+        a740Pm4Type7(0x17u, 1u),
+        1u << 27,
+        a740Pm4Type7(0x48u, 7u),
+        (1u << 0) | (1u << 1) | (1u << 3) | (1u << 6) | (1u << 8),
+        0x00000003u,
+        0x20000000u,
+        0x00000002u,
+        uint32_t(kPwrupIova),
+        uint32_t(kPwrupIova >> 32),
+        1u << 31
+    };
+    uint32_t fence = 0u;
+    status = gTurnipRings[GpuRings::Desktop].submit(initWords, 10u, &fence);
+    if (status || !waitDesktopFence(fence, 200u)) {
+        snprintf(row, sizeof(row), "T meinit %x", unsigned(status));
+        ops->setRow(7, row);
+        return false;
+    }
+
+    // 10. Scratch write verification (CP_MEM_WRITE = 0x3d).
+    volatile uint32_t *scratch = static_cast<volatile uint32_t *>(gScratchMem.mapping());
+    scratch[0] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t writeWords[4] = {
+        a740Pm4Type7(0x3du, 3u),
+        uint32_t(kScratchIova),
+        uint32_t(kScratchIova >> 32),
+        0x5e9a740u
+    };
+    status = gTurnipRings[GpuRings::Desktop].submit(writeWords, 4u, &fence);
+    if (status || !waitDesktopFence(fence, 200u) || scratch[0] != 0x5e9a740u) {
+        snprintf(row, sizeof(row), "T scratch %x %x", unsigned(status), scratch[0]);
+        ops->setRow(7, row);
+        return false;
+    }
+
+    // 11. Authenticate ZAP shader and leave secure mode on Desktop ring.
+    if (ops->zapAuth && ops->zapAuth()) {
+        const uint32_t secWords[2] = {a740Pm4Type7(0x66u, 1u), 0u};
+        status = gTurnipRings[GpuRings::Desktop].submit(secWords, 2u, &fence);
+        if (status || !waitDesktopFence(fence, 200u)) {
+            ops->setRow(2, "T zap sec fail");
+        } else {
+            ops->setRow(2, "T Z ok");
+        }
+    } else {
+        ops->setRow(2, "T Z skip");
+    }
+
+    // 12. Install Desktop's KMD postamble and preemption record pointers.
+    status = gTurnipRings[GpuRings::Desktop].begin();
+    if (status) {
+        snprintf(row, sizeof(row), "T begin %x", unsigned(status));
+        ops->setRow(7, row);
+        return false;
+    }
+
+    // 13. Attach SPI 332 and verify fence IRQ delivery.
+    gRetireCall = thread_call_allocate_with_options(turnipRetireWork, nullptr,
+                                                    THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    gFaultCall = thread_call_allocate_with_options(turnipFaultWork, nullptr,
+                                                   THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    uint32_t readback = 0u;
+    uint64_t router = ~0ull;
+    const IOReturn irqSt = armcpu_spi_attach
+        ? armcpu_spi_attach(kGpuSpiIntid, false, turnipGpuIrq, nullptr, &readback, &router)
+        : kIOReturnUnsupported;
+    __atomic_store_n(&gTurnipIrqAttached, irqSt == kIOReturnSuccess ? 1u : 0u, __ATOMIC_RELEASE);
+    IOSleep(20);
+    const uint32_t beforeIrq = __atomic_load_n(&gTurnipIrqCount, __ATOMIC_RELAXED);
+    const uint32_t nopWord = a740Pm4Type7(A740_PM4_CP_NOP, 0u);
+    if (!gTurnipRings[GpuRings::Desktop].submit(&nopWord, 1u, &fence)) (void)waitDesktopFence(fence, 200u);
+    IOSleep(20);
+    const uint32_t afterIrq = __atomic_load_n(&gTurnipIrqCount, __ATOMIC_RELAXED);
+    snprintf(row, sizeof(row), "T I a%x n%u/%u", unsigned(irqSt), beforeIrq, afterIrq);
+    ops->setRow(3, row);
+
+    // 14. Register TurnipAccelerator and start GpuDevice before registerService().
+    if (OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily")) {
+        ops->setRow(6, "T nokext");
+        return false;
+    }
+    const OSSymbol *baseName = OSSymbol::withCString("IOAccelerator");
+    const OSMetaClass *parent = baseName ? OSMetaClass::getMetaClassWithName(baseName) : nullptr;
+    OSSafeReleaseNULL(baseName);
+    if (!parent || parent->getClassSize() != 136u) {
+        ops->setRow(6, "T nobase");
+        return false;
+    }
+    void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!modHandle) {
+        ops->setRow(6, "T premod");
+        return false;
+    }
+    turnip_accelerator_static_init();
+    if (OSMetaClass::postModLoad(modHandle) || turnip_accelerator_instance_size() != 136u) {
+        ops->setRow(6, "T postmod");
+        return false;
+    }
+    IOService *accel = turnip_accelerator_allocate();
+    if (!accel || !accel->init()) {
+        OSSafeReleaseNULL(accel);
+        ops->setRow(6, "T noaccel");
+        return false;
+    }
+    accel->setProperty("MetalPluginName", "TurnipMetal");
+    accel->setProperty("MetalPluginClassName", "TurnipMetalDevice");
+    accel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+    accel->setProperty("NativeSandboxGrantProcess", "*");
+    accel->setProperty("model", "Adreno 740");
+    accel->setProperty("gpu-core-count", 6u, 32u);
+    (void)setOsDataU32(accel, "vendor-id", 0x5143u);
+    (void)setOsDataU32(accel, "device-id", A740_CHIP_ID);
+
+    IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+    if (!attachParent) attachParent = IOService::getPlatform();
+    IOService *gpuNode = new IOService;
+    bool gpuNodeUp = false;
+    if (gpuNode && gpuNode->init()) {
+        gpuNode->setName("sgx");
+        if (gpuNode->attach(attachParent)) {
+            attachParent = gpuNode;
+            gpuNodeUp = true;
+        }
+    }
+
+    if (!accel->attach(attachParent)) {
+        OSSafeReleaseNULL(gpuNode);
+        accel->release();
+        ops->setRow(6, "T attach fail");
+        return false;
+    }
+
+    GpuDeviceConfig cfg{};
+    cfg.rings = &gTurnipRings;
+    cfg.space = &gTurnipSpace;
+    cfg.power = {nullptr, powerAcquire, powerRelease, powerAwake, powerPlaced, powerPolled, powerRingFailed, powerLog};
+    cfg.info.chip_id = A740_CHIP_ID;
+    cfg.info.flags = GpuInfoCached | GpuInfoRayTracing;
+    cfg.info.gmem_base = 0x1000000ULL;
+    cfg.info.uche_trap_base = 0x1fffffffff000ULL;
+    cfg.info.gmem_bytes = 3u << 20;
+    cfg.info.highest_bank_bit = 16u;
+    cfg.info.ubwc_swizzle = 6u;
+    cfg.info.ubwc_version = 4u;
+    cfg.info.macrotile_mode = 1u;
+    cfg.info.cores = 6u;
+    cfg.info.max_bo_bytes = GpuMemoryMaxBytes;
+    cfg.info.budget_bytes = kGpuBudgetBytes;
+    cfg.output_bits = oas;
+    cfg.render_reserve = kRenderReserveBytes;
+
+    status = GpuStart(&gTurnipDevice, accel, cfg);
+    if (status) {
+        accel->detach(attachParent);
+        OSSafeReleaseNULL(gpuNode);
+        accel->release();
+        snprintf(row, sizeof(row), "T start %x", unsigned(status));
+        ops->setRow(6, row);
+        return false;
+    }
+
+    gTurnipDevice.setClock(readAlwaysOnCounter(), mach_absolute_time());
+    __atomic_store_n(&gTurnipReady, 1u, __ATOMIC_RELEASE);
+
+    accel->registerService();
+    if (gpuNodeUp) attachParent->registerService();
+    OSSafeReleaseNULL(gpuNode);
+
+    thread_t tickThread = nullptr;
+    if (kernel_thread_start(turnipTickThread, nullptr, &tickThread) == KERN_SUCCESS) thread_deallocate(tickThread);
+    if (ops->startHeartbeat) ops->startHeartbeat();
+    unsigned dcvs = 0u;
+    if (PE_parse_boot_argn("gpu-dcvs", &dcvs, sizeof(dcvs)) && dcvs && ops->startDcvs) ops->startDcvs();
+
+    ops->setRow(6, "T TurnipMetal UP");
+    ops->setRow(7, "T A740 4-ring ok");
+    IOLog("TurnipGpu: TurnipMetal A740 online (oas=%u space=%u irq=%u)\n",
+          oas, spaceBits, __atomic_load_n(&gTurnipIrqAttached, __ATOMIC_RELAXED));
+    return true;
+}
+
+bool sheng_turnip_gpu_active(void)
+{
+    return __atomic_load_n(&gTurnipActive, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool sheng_turnip_gpu_ring_pending(void)
+{
+    if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) return false;
+    return int32_t(gTurnipRings.submitted() - gTurnipRings.retired()) > 0;
+}
+
+uint32_t sheng_turnip_gpu_submit_count(void)
+{
+    return __atomic_load_n(&gTurnipSubmits, __ATOMIC_RELAXED);
+}
+
+bool sheng_turnip_gpu_query_fences(uint32_t *issued, uint32_t *retired)
+{
+    if (!issued || !retired) return false;
+    if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) {
+        *issued = 0u;
+        *retired = 0u;
+        return true;
+    }
+    *issued = gTurnipRings.submitted();
+    *retired = gTurnipRings.retired();
+    return true;
+}
+
+void sheng_turnip_gpu_register_display_wake(void (*cb)(void *), void *ctx)
+{
+    __atomic_store_n(&gDisplayWakeCtx, ctx, __ATOMIC_RELAXED);
+    __atomic_store_n(&gDisplayWakeCb, cb, __ATOMIC_RELEASE);
+}
+
+} // extern "C"

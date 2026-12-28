@@ -24,6 +24,9 @@
 #include "dpu/Sm8550Dpu9Planes.h"
 #include "dpu/Sm8550Dpu9Color.h"
 #include "dpu/Sm8550Dpu9Sync.h"
+#if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
+#include "TurnipGpuBridge.h"
+#endif
 
 extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 
@@ -881,6 +884,36 @@ const NativeDpuBackendOps gShengDpu9Ops = {
     dpu9ScheduleVfpDcs,
 };
 
+#if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
+static bool dpu9TurnipQuerySurfaceFences(void *, const native_dpu::SurfaceKey *, uint32_t,
+                                         uint32_t *issued, uint32_t *retired, uint32_t *status) {
+    if (!issued || !retired || !status) return false;
+    *status = native_dpu::kFenceReadyGlobal;
+    return sheng_turnip_gpu_query_fences(issued, retired);
+}
+
+const NativeDpuBackendOps gShengDpu9TurnipOps = {
+    native_dpu::kBackendAbiVersion,
+    sizeof(NativeDpuBackendOps),
+    gShengDpu9Ops.capabilities,
+    "sm8550-dpu9-sheng",
+    &gDpu9,
+    dpu9Start,
+    dpu9Stop,
+    dpu9CanScanout,
+    dpu9Present,
+    dpu9Blank,
+    dpu9PollLatched,
+    dpu9TurnipQuerySurfaceFences,
+    dpu9ScanoutBusy,
+    dpu9ScanoutReleased,
+    dpu9ActiveScanoutKeys,
+    dpu9SetRefreshRate,
+    dpu9GetRefreshRate,
+    dpu9ScheduleVfpDcs,
+};
+#endif
+
 } // namespace
 
 // Fixed-size UBWC surface/companion registry (mirrors PadDpuUbwc.h: never evicts
@@ -1426,7 +1459,14 @@ void sheng_dpu9_backend_probe(void) {
         native_dpu9_stats[0] = -1;
         return;
     }
-    const int rc = native_dpu_register_backend(&gShengDpu9Ops);
+    const NativeDpuBackendOps *ops = &gShengDpu9Ops;
+#if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
+    unsigned turnip = 0u;
+    if (PE_parse_boot_argn("gpu-turnip", &turnip, sizeof(turnip)) && turnip == 1u) {
+        ops = &gShengDpu9TurnipOps;
+    }
+#endif
+    const int rc = native_dpu_register_backend(ops);
     native_dpu9_stats[0] = (rc == 0) ? 1 : -2;
 #endif
 }

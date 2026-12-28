@@ -13,3 +13,7 @@ commit = "19d7e705ad716b3659908a7bc2eb7536de0b65e0"
 [companion.uefi]
 repository = "UniXNU/uefi-sheng"
 commit = "f8cd5789f33614fabee0901fbb512b050efbaa58"
+
+[companion.turnipmetal]
+repository = "yudian0707-bot/TurnipMetal"
+commit = "6648789e33a404fce9ca0601b8fe4027d196bf1a"

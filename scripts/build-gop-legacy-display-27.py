@@ -301,6 +301,13 @@ if MACOS and BUILD == '26C5035r':
         ('setDigitalOutMode', dom_anchor),
     ):
         require(nld_orig.count(anchor) == 1, f'Unique NativeLegacyDisplay {label} anchor (found {nld_orig.count(anchor)})')
+    turnip_dir = Path(os.environ.get('TURNIP_METAL_DIR') or DEVICE.parent / 'TurnipMetal')
+    nld_turnip = (turnip_dir / 'kernel/GpuDevice.cpp').is_file()
+    turnip_wake_reg = 'native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
+    turnip_wake_unreg = 'if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);'
+    if nld_turnip:
+        require(nld_orig.count(turnip_wake_reg) == 1, f'Unique NativeLegacyDisplay wake register anchor (found {nld_orig.count(turnip_wake_reg)})')
+        require(nld_orig.count(turnip_wake_unreg) == 1, f'Unique NativeLegacyDisplay wake unregister anchor (found {nld_orig.count(turnip_wake_unreg)})')
     nld_patched = nld_orig.replace(
         cls_anchor,
         'extern "C" {\n'
@@ -308,9 +315,21 @@ if MACOS and BUILD == '26C5035r':
         'int native_dpu9_set_brightness_correction(uint32_t);\n'
         'int native_dpu9_set_refresh_hz(uint32_t);\n'
         'uint32_t native_dpu9_get_refresh_hz(void);\n'
-        '}\n' + cls_anchor,
+        + ('void sheng_turnip_gpu_register_display_wake(void (*)(void *), void *);\n' if nld_turnip else '')
+        + '}\n' + cls_anchor,
         1,
-    ).replace(
+    )
+    if nld_turnip:
+        nld_patched = nld_patched.replace(
+            turnip_wake_reg,
+            turnip_wake_reg + '\n                    sheng_turnip_gpu_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);',
+            1,
+        ).replace(
+            turnip_wake_unreg,
+            turnip_wake_unreg + '\n        sheng_turnip_gpu_register_display_wake(nullptr,nullptr);',
+            1,
+        )
+    nld_patched = nld_patched.replace(
         mtx_anchor,
         mtx_anchor + '\n'
         '    volatile uint32_t shengTimingID=uint32_t(kDisplayTimingID);\n'
@@ -934,9 +953,15 @@ IOA2 = Path(os.environ.get('NATIVE_IOA2_AUDIO_DIR') or
 USE_NATIVE_IOA2_AUDIO = (not MACOS) and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
 # Upstream QcomDevAuth (#145) stays gated off while local ShengDevauth owns QTEE/RPMB/cover.
 USE_UPSTREAM_QCOM_DEVAUTH = False
+TURNIP = Path(os.environ.get('TURNIP_METAL_DIR') or DEVICE.parent / 'TurnipMetal')
+HAS_TURNIP = MACOS and BUILD == '26C5035r' and (TURNIP / 'kernel/GpuDevice.cpp').is_file()
 board_objects = []
 audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
-dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
+dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform')) + (
+    ('-DSHENG_TURNIP_GPU=1', '-I', str(KITS)) if HAS_TURNIP else ())
+gpu_power_extra = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
+                                    'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))) + (
+    ('-DSHENG_TURNIP_GPU=1', '-I', str(KITS)) if HAS_TURNIP else ())
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
@@ -950,10 +975,84 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
                     *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
-                    ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
-                                                        'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
+                    ('GpuPowerProbe', gpu_power_extra)]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
+if HAS_TURNIP:
+    from kc_image import Image as KcImage
+    TURNIP_OUT = board_dir / 'turnip-gpu'
+    TURNIP_OUT.mkdir(parents=True, exist_ok=True)
+    iosurf_syms = [
+        '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task',
+        '__ZN13IOSurfaceRoot28copyPortNameForSurfaceInTaskEP4taskP9IOSurfacePj',
+        '__ZNK9IOSurface19getMemoryDescriptorEv',
+        '__ZNK9IOSurface14getAllocOffsetEv',
+        '__ZNK9IOSurface12getAllocSizeEv',
+        '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj',
+        '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE',
+        '__ZN20IOSurfaceDeviceCache10setCurrentEv',
+        '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb',
+        '__ZN20IOSurfaceSharedEvent15signalCompletedEy',
+    ]
+    kc_path = ROOT / f'out/ipsw/{BUILD}/kernelcache.decompressed'
+    require(kc_path.is_file(), f'Missing {kc_path} for TurnipMetal IOSurface bindings')
+    kc_raw = kc_path.read_bytes()
+    kc_root = KcImage(kc_raw)
+    iosurf_img = KcImage(kc_raw, kc_root.entries['com.apple.iokit.IOSurface'][1])
+    sym_to_va = {}
+    for va, names in iosurf_img.symbols().items():
+        for name in names:
+            sym_to_va.setdefault(name, va)
+    missing_syms = [s for s in iosurf_syms if s not in sym_to_va]
+    if missing_syms:
+        cands = sorted({n for n in sym_to_va if any(k in n for k in ('IOSurfaceRoot', 'IOSurfaceDeviceCache', 'IOSurfaceSharedEvent', 'deviceCacheForAccelerator', 'getMemoryDescriptor', 'getAllocOffset', 'getAllocSize'))})
+        raise SystemExit(f'Missing IOSurface symbols in {BUILD}: {missing_syms}\nCandidates: {cands[:80]}')
+    t_text, t_addrs = '.text\n.p2align 2\n', ''
+    for sym in iosurf_syms:
+        if sym in bindings:
+            continue
+        t_addrs += f'.globl {sym}.original\n.set {sym}.original, {sym_to_va[sym] + slide:#x}\n'
+        t_text += f'.globl {sym}\n{sym}:\n bti c\n b {sym}.original\n'
+    (TURNIP_OUT / 'turnip-iosurface-bindings.S').write_text(t_text)
+    (TURNIP_OUT / 'turnip-iosurface-addresses.S').write_text(t_addrs)
+    for stem in ('turnip-iosurface-bindings', 'turnip-iosurface-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', TURNIP_OUT / (stem + '.S'), '-o', TURNIP_OUT / (stem + '.o')])
+    # Put UniXNU kits/ArmSmmu4K BEFORE TurnipMetal/kernel/ArmSmmu4K so ArmSmmu4K.h comes from UniXNU (strict superset).
+    turnip_inc = tuple(x for d in (
+        TURNIP,
+        TURNIP / 'kernel',
+        TURNIP / 'kernel/a740',
+        ROOT / 'kits/ArmSmmu4K',
+        TURNIP / 'kernel/ArmSmmu4K',
+        KITS,
+        ROOT / 'drivers/Adreno740',
+        ROOT / 'drivers/AdrenoMetal',
+        ROOT / 'kits/AdrenoFirmware',
+        ROOT / 'kits/AdrenoPM4',
+        ROOT / 'kits/Sm8550Platform',
+    ) for x in ('-I', str(d)))
+    turnip_cpp_flags = ('-DSHENG_TURNIP_GPU=1', '-DGPU_USER_CLIENT_CLASS=TurnipGpuUserClient', '-Wno-overloaded-virtual') + turnip_inc
+    compile_c(TURNIP / 'kernel/ArmSmmu4K/ArmSmmu4KPaged.c', TURNIP_OUT / 'ArmSmmu4KPaged.o',
+              extra=('-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(TURNIP / 'kernel/ArmSmmu4K')))
+    board_objects += [TURNIP_OUT / 'ArmSmmu4KPaged.o', TURNIP_OUT / 'turnip-iosurface-bindings.o', TURNIP_OUT / 'turnip-iosurface-addresses.o']
+    for src in (
+        *(TURNIP / 'kernel' / f for f in ('GpuCache.cpp', 'GpuDevice.cpp', 'GpuMemory.cpp', 'GpuResidency.cpp',
+                                          'GpuScheduler.cpp', 'GpuSpace.cpp', 'GpuSurfaceCache.cpp',
+                                          'GpuUserClient.cpp', 'GpuWindows.cpp')),
+        *(TURNIP / 'kernel/a740' / f for f in ('A740Ring.cpp', 'A740Rings.cpp')),
+        KITS / 'TurnipGpuBridge.cpp',
+    ):
+        obj_out = TURNIP_OUT / (src.stem + '.o')
+        compile_cpp(src, obj_out, turnip_cpp_flags)
+        board_objects.append(obj_out)
+    compile_cpp(KITS / 'TurnipAccelerator.cpp', TURNIP_OUT / 'TurnipAccelerator.o',
+                ('-Wno-overloaded-virtual', '-I', str(ROOT / 'drivers/AdrenoMetal'), '-I', str(TURNIP),
+                 '-I', str(TURNIP / 'kernel'), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(TURNIP / 'kernel/ArmSmmu4K')))
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_TurnipAccelerator.cpp',
+         TURNIP_OUT / 'TurnipAccelerator.o', TURNIP_OUT / 'TurnipAccelerator.late.o'])
+    board_objects.append(TURNIP_OUT / 'TurnipAccelerator.late.o')
+    print(f'TurnipMetal A740: compiled kernel core + bridge + late TurnipAccelerator + {len(iosurf_syms)} IOSurface bindings')
 for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ()), ('ShengTorch', ('-Oz',)), ('ShengTelemetry', ('-Oz',))]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
@@ -1440,6 +1539,14 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
+if HAS_TURNIP:
+    sources += [KITS / name for name in ('TurnipGpuBridge.h', 'TurnipGpuBridge.cpp', 'TurnipAccelerator.cpp')]
+    sources += [TURNIP / 'gpu_abi.h', TURNIP / 'kernel/ArmSmmu4K/ArmSmmu4KPaged.h', TURNIP / 'kernel/ArmSmmu4K/ArmSmmu4KPaged.c']
+    sources += [TURNIP / 'kernel' / f for f in ('GpuCache.cpp', 'GpuDevice.cpp', 'GpuDevice.h', 'GpuHardware.h', 'GpuMemory.cpp', 'GpuMemory.h',
+                                                'GpuPlatform.h', 'GpuResidency.cpp', 'GpuScheduler.cpp', 'GpuScheduler.h', 'GpuSpace.cpp',
+                                                'GpuSpace.h', 'GpuSurfaceCache.cpp', 'GpuSurfaceCache.h', 'GpuTimeline.h', 'GpuUserClient.cpp',
+                                                'GpuUserClient.h', 'GpuWindows.cpp')]
+    sources += [TURNIP / 'kernel/a740' / f for f in ('A740Regs.h', 'A740Ring.cpp', 'A740Ring.h', 'A740Rings.cpp', 'A740Rings.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
 sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
             'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h', 'ShengStockFallbackEq.h',
