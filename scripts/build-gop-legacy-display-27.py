@@ -994,8 +994,14 @@ if HAS_TURNIP:
         '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb',
         '__ZN20IOSurfaceSharedEvent15signalCompletedEy',
     ]
-    kc_path = ROOT / f'out/ipsw/{BUILD}/kernelcache.decompressed'
-    require(kc_path.is_file(), f'Missing {kc_path} for TurnipMetal IOSurface bindings')
+    kc_candidates = []
+    kc_env = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED')
+    if kc_env:
+        kc_candidates.append(Path(kc_env))
+    kc_candidates.append(ROOT / f'out/ipsw/{BUILD}/kernelcache.decompressed')
+    kc_candidates.extend(p / f'out/ipsw/{BUILD}/kernelcache.decompressed' for p in ROOT.parents)
+    kc_path = next((p for p in kc_candidates if p.is_file()), None)
+    require(kc_path is not None, f'Missing kernelcache.decompressed for TurnipMetal IOSurface bindings (checked {[str(p) for p in kc_candidates[:6]]})')
     kc_raw = kc_path.read_bytes()
     kc_root = KcImage(kc_raw)
     iosurf_img = KcImage(kc_raw, kc_root.entries['com.apple.iokit.IOSurface'][1])
