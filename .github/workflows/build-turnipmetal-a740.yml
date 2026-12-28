@@ -50,10 +50,12 @@ jobs:
             fi
           fi
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          SDK_PATH=$(DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-path)
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          echo "SDKROOT=$SDK_PATH" >> "$GITHUB_ENV"
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
-          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-path
+          echo "$SDK_PATH"
 
       - name: Install build tools
         run: |
