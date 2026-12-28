@@ -1,0 +1,151 @@
+name: build-turnipmetal-a740
+
+on:
+  push:
+    branches: [feat/sheng-parity]
+    paths:
+      - .github/workflows/build-turnipmetal-a740.yml
+  workflow_dispatch:
+    inputs:
+      turnip_ref:
+        description: "TurnipMetal ref to build"
+        type: string
+        default: "feat/a740"
+      runner:
+        description: "macOS runner label"
+        type: string
+        default: "namespace-profile-macos26"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-turnipmetal-a740-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    runs-on: ${{ inputs.runner || 'namespace-profile-macos26' }}
+    timeout-minutes: 90
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: yudian0707-bot/TurnipMetal
+          ref: ${{ inputs.turnip_ref || 'feat/a740' }}
+          path: TurnipMetal
+
+      - name: Select Xcode 26.x
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk macosx --show-sdk-path
+
+      - name: Install build tools
+        run: |
+          brew install ninja bison flex cmake ccache glslang
+          {
+            echo "$(brew --prefix bison)/bin"
+            echo "$(brew --prefix flex)/bin"
+          } >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q 'meson>=1.7.0' mako packaging pyyaml
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/venv/bin/meson" --version
+
+      - name: Restore pinned Mesa source
+        id: mesa-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: TurnipMetal/inputs/git/mesa
+          key: turnip-mesa-src-${{ hashFiles('TurnipMetal/pins/mesa.lock.toml') }}
+
+      - name: Restore pinned LLVM 21.1.8 archives
+        id: llvm-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: TurnipMetal/inputs/*.tar.xz
+          key: turnip-llvm-src-${{ hashFiles('TurnipMetal/pins/metal-compiler.lock.toml') }}
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: TurnipMetal/inputs/compile-cache/ccache
+          key: turnip-a740-macos-ccache-${{ hashFiles('TurnipMetal/pins/mesa.lock.toml', 'TurnipMetal/mesa/series', 'TurnipMetal/pins/metal-compiler.lock.toml', 'TurnipMetal/tools/metal_backend.py', 'TurnipMetal/tools/build_macos.py') }}-${{ github.run_id }}
+          restore-keys: |
+            turnip-a740-macos-ccache-${{ hashFiles('TurnipMetal/pins/mesa.lock.toml', 'TurnipMetal/mesa/series', 'TurnipMetal/pins/metal-compiler.lock.toml', 'TurnipMetal/tools/metal_backend.py', 'TurnipMetal/tools/build_macos.py') }}-
+            turnip-a740-macos-ccache-
+
+      - name: Build TurnipMetal.bundle and programs
+        working-directory: TurnipMetal
+        run: |
+          python3 tools/build_macos.py --output build --inputs inputs --programs
+
+      - name: Save pinned Mesa source
+        if: always() && steps.mesa-cache.outputs.cache-hit != 'true' && hashFiles('TurnipMetal/inputs/git/mesa/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: TurnipMetal/inputs/git/mesa
+          key: turnip-mesa-src-${{ hashFiles('TurnipMetal/pins/mesa.lock.toml') }}
+
+      - name: Save pinned LLVM 21.1.8 archives
+        if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('TurnipMetal/inputs/*.tar.xz') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: TurnipMetal/inputs/*.tar.xz
+          key: turnip-llvm-src-${{ hashFiles('TurnipMetal/pins/metal-compiler.lock.toml') }}
+
+      - name: Save ccache
+        if: always() && hashFiles('TurnipMetal/inputs/compile-cache/ccache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: TurnipMetal/inputs/compile-cache/ccache
+          key: turnip-a740-macos-ccache-${{ hashFiles('TurnipMetal/pins/mesa.lock.toml', 'TurnipMetal/mesa/series', 'TurnipMetal/pins/metal-compiler.lock.toml', 'TurnipMetal/tools/metal_backend.py', 'TurnipMetal/tools/build_macos.py') }}-${{ github.run_id }}
+
+      - name: Verify bundle and programs
+        working-directory: TurnipMetal
+        run: |
+          set -euo pipefail
+          test "$(lipo -archs build/TurnipMetal.bundle/Contents/MacOS/TurnipMetal)" = "arm64e"
+          test "$(lipo -archs build/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib)" = "arm64e"
+          codesign --verify --deep --strict --verbose=2 build/TurnipMetal.bundle
+          cat build/TurnipMetal.json
+          grep -q '"0x43050a01"' build/TurnipMetal.json
+          grep -q '"gpu_abi": 2' build/TurnipMetal.json
+          for p in metal-conformance metal-bench metal-rays; do
+            test "$(lipo -archs "build/programs/$p")" = "arm64e"
+            codesign --verify --strict "build/programs/$p"
+          done
+          ls -lh build/TurnipMetal.bundle/Contents/MacOS/TurnipMetal \
+                 build/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib \
+                 build/programs/metal-conformance build/programs/metal-bench build/programs/metal-rays
+
+      - name: Pack artifact
+        working-directory: TurnipMetal
+        run: |
+          tar -czf turnipmetal-a740.tar.gz \
+            -C build TurnipMetal.bundle TurnipMetal.json \
+            programs/metal-conformance programs/metal-bench programs/metal-rays
+          ls -lh turnipmetal-a740.tar.gz
+
+      - name: Upload TurnipMetal A740 bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnipmetal-a740-bundle
+          retention-days: 7
+          if-no-files-found: error
+          path: TurnipMetal/turnipmetal-a740.tar.gz
