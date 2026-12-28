@@ -1023,6 +1023,12 @@ if HAS_TURNIP:
     (TURNIP_OUT / 'turnip-iosurface-addresses.S').write_text(t_addrs)
     for stem in ('turnip-iosurface-bindings', 'turnip-iosurface-addresses'):
         run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', TURNIP_OUT / (stem + '.S'), '-o', TURNIP_OUT / (stem + '.o')])
+    # Resolve AdrenoMetal through the drivers/Adreno740 symlink (tree/drivers does not link AdrenoMetal directly).
+    adreno_metal_dir = (ROOT / 'drivers/Adreno740').resolve().parent / 'AdrenoMetal'
+    if not (adreno_metal_dir / 'OriginalAcceleratorABI.h').is_file():
+        adreno_metal_dir = ROOT / 'drivers/AdrenoMetal'
+    require((adreno_metal_dir / 'OriginalAcceleratorABI.h').is_file(),
+            f'Missing OriginalAcceleratorABI.h in {adreno_metal_dir}')
     # Put UniXNU kits/ArmSmmu4K BEFORE TurnipMetal/kernel/ArmSmmu4K so ArmSmmu4K.h comes from UniXNU (strict superset).
     turnip_inc = tuple(x for d in (
         TURNIP,
@@ -1032,7 +1038,7 @@ if HAS_TURNIP:
         TURNIP / 'kernel/ArmSmmu4K',
         KITS,
         ROOT / 'drivers/Adreno740',
-        ROOT / 'drivers/AdrenoMetal',
+        adreno_metal_dir,
         ROOT / 'kits/AdrenoFirmware',
         ROOT / 'kits/AdrenoPM4',
         ROOT / 'kits/Sm8550Platform',
@@ -1052,7 +1058,7 @@ if HAS_TURNIP:
         compile_cpp(src, obj_out, turnip_cpp_flags)
         board_objects.append(obj_out)
     compile_cpp(KITS / 'TurnipAccelerator.cpp', TURNIP_OUT / 'TurnipAccelerator.o',
-                ('-Wno-overloaded-virtual', '-I', str(ROOT / 'drivers/AdrenoMetal'), '-I', str(TURNIP),
+                ('-Wno-overloaded-virtual', '-I', str(adreno_metal_dir), '-I', str(TURNIP),
                  '-I', str(TURNIP / 'kernel'), '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(TURNIP / 'kernel/ArmSmmu4K')))
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_TurnipAccelerator.cpp',
