@@ -34,9 +34,15 @@ extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+
+extern "C" {
+bool sheng_display_standby_mmio_ready(void);
+bool sheng_dpu_vblank_avr_kick(void);
+}
 #endif
 
 namespace {
@@ -127,6 +133,24 @@ constexpr uint32_t kShengDsppPccOffset  = 0x01700u;
 constexpr uint32_t kCtlDsppFlushBase    = 0x0013cu;
 constexpr uint32_t kCtlDsppPccFlushBit  = 1u << 4;
 constexpr uint32_t kCtlFlushDspp        = 1u << 29;
+
+// SM8550 DPU 9.0 static-screen AVR constants (verified against ianchb/sm8550-mainline @ 42f3b40c
+// dpu_hw_intf.c, dpu_9_0_sm8550.h, dpu_hw_ctl.c, dsi.xml and NT36532E 120/60 Hz AVR mode).
+constexpr uint32_t kShengIntf1Base      = 0x35000u;
+constexpr uint32_t kShengIntf2Base      = 0x36000u;
+constexpr uint32_t kIntfVsyncPeriodF0   = 0x00cu;
+constexpr uint32_t kIntfLineCount       = 0x0b0u;
+constexpr uint32_t kIntfAvrControl      = 0x270u;
+constexpr uint32_t kIntfAvrMode         = 0x274u;
+constexpr uint32_t kIntfAvrVtotal       = 0x27cu;
+constexpr uint32_t kCtlIntfFlush        = 0x110u;
+constexpr uint32_t kCtlIntfFlushDsi     = (1u << 1) | (1u << 2);
+constexpr uint32_t kCtlFlushIntf        = 1u << 31;
+constexpr uint32_t kDsiVidCfg0Raw       = 0x010u; // dsi.xml 0x00c + 4 (DSI 6G v2.7 shift)
+constexpr uint32_t kDsiVidCfg0Avr       = 1u << 29;
+constexpr uint32_t kAvrIdleMs           = 150u;
+constexpr uint32_t kAvrMinVp            = 1000000u;
+constexpr uint32_t kAvrMaxVp            = 4000000u;
 
 // MMIO abstraction (real IODeviceMemory in kernel, mock register bank in host tests).
 struct MmioOps {
@@ -279,6 +303,10 @@ Dpu9State gDpu9;
 
 void dpu9InitPccLock();
 void dpu9ReplayPcc(Dpu9State &st);
+void avrInit();
+void avrOnPresent(Dpu9State &st, uint64_t nowAbs);
+void avrUnblock();
+extern "C" void sheng_dpu9_avr_quiesce(void);
 
 static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
                           bool active[sm8550_dpu9::kMaxLayers],
@@ -604,12 +632,14 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->pendingFlushMask = 0u;
     syncUbwcDiag();
     dpu9ReplayPcc(*st);
+    avrUnblock();
     return true;
 }
 
 static void dpu9Stop(void *ctx) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return;
+    sheng_dpu9_avr_quiesce();
     st->started = false;
     st->hasLayout = false;
     st->ubwcReady = false;
@@ -696,8 +726,10 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
         }
     }
     ++st->presents;
-    if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
+    const uint64_t latchNow = st->io.nowAbs ? st->io.nowAbs(st->io.cookie) : 0u;
+    if (outLatchHint) *outLatchHint = latchNow;
     syncUbwcDiag();
+    avrOnPresent(*st, latchNow);
     return true;
 }
 
@@ -705,6 +737,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     if (blankOn) {
+        sheng_dpu9_avr_quiesce();
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;
         for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
@@ -714,6 +747,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
         dpu9ReplayPcc(*st);
+        avrUnblock();
     }
     return true;
 }
@@ -1353,6 +1387,7 @@ void sheng_dpu9_backend_probe(void) {
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
     dpu9InitPccLock();
+    avrInit();
     unsigned ubwcMode = 0u;
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
         __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
@@ -1555,6 +1590,353 @@ int native_dpu9_pcc_set_mode(int32_t mode) {
     gPcc.mode = mode;
     applyPccLocked(gDpu9);
     pccUnlock();
+    return 0;
+}
+}
+
+namespace {
+struct AvrState {
+    volatile int32_t mode = 0; // 0=off, 1=auto 120<->60 after 150 ms idle, 2=force-60 diag
+    bool prepared = false;
+    bool blocked = false;
+    bool vidCfgSaved = false;
+    uint32_t savedVidCfg0[2] = {};
+    uint32_t bootVp = 0u;
+    uint32_t avrVtotal = 0u;
+    int32_t lastErr = 0;
+    volatile uint32_t stretched = 0u;
+    volatile uint32_t leaving = 0u;
+    volatile uint32_t irqAllowed = 0u;
+    volatile uint32_t timerArmed = 0u;
+    volatile uint64_t lastPresentAbs = 0u;
+    volatile uint32_t stretchCount = 0u;
+    volatile uint32_t unstretchCount = 0u;
+    volatile uint32_t irqUnstretchCount = 0u;
+    uint32_t fallbackUnstretchCount = 0u;
+    uint64_t idleAbs = 0u;
+#ifndef SHENG_DPU9_HOST_TEST
+    IOLock *lock = nullptr;
+    thread_call_t idleCall = nullptr;
+#endif
+};
+
+AvrState gAvr;
+} // namespace
+
+extern "C" {
+// [0] mode, [1] prepared, [2] stretched, [3] leaving, [4] blocked,
+// [5] stretchCount, [6] unstretchCount, [7] irqUnstretchCount, [8] fallbackUnstretchCount,
+// [9] bootVp, [10] avrVtotal, [11] lastErr
+volatile int32_t native_dpu9_avr_diag[12];
+}
+
+namespace {
+#ifndef SHENG_DPU9_HOST_TEST
+void avrLock() { if (gAvr.lock) IOLockLock(gAvr.lock); }
+void avrUnlock() { if (gAvr.lock) IOLockUnlock(gAvr.lock); }
+void avrDelayMs(unsigned ms) { IOSleep(ms); }
+bool avrMmioReady() { return sheng_display_standby_mmio_ready(); }
+bool avrKickVblank() { return sheng_dpu_vblank_avr_kick(); }
+uint64_t avrNowAbs() { return mach_absolute_time(); }
+void avrScheduleAt(uint64_t deadline) {
+    if (gAvr.idleCall) (void)thread_call_enter_delayed(gAvr.idleCall, deadline);
+}
+void avrCancelTimer() {
+    if (gAvr.idleCall) (void)thread_call_cancel(gAvr.idleCall);
+}
+#else
+void avrLock() {}
+void avrUnlock() {}
+void avrDelayMs(unsigned) {}
+bool avrMmioReady() { return true; }
+bool avrKickVblank() { return true; }
+uint64_t avrNowAbs() { return gDpu9.io.nowAbs ? gDpu9.io.nowAbs(gDpu9.io.cookie) : 0u; }
+void avrScheduleAt(uint64_t) {}
+void avrCancelTimer() {}
+#endif
+
+void avrSyncDiagLocked() {
+    native_dpu9_avr_diag[0] = __atomic_load_n(&gAvr.mode, __ATOMIC_RELAXED);
+    native_dpu9_avr_diag[1] = gAvr.prepared ? 1 : 0;
+    native_dpu9_avr_diag[2] = static_cast<int32_t>(__atomic_load_n(&gAvr.stretched, __ATOMIC_RELAXED));
+    native_dpu9_avr_diag[3] = static_cast<int32_t>(__atomic_load_n(&gAvr.leaving, __ATOMIC_RELAXED));
+    native_dpu9_avr_diag[4] = gAvr.blocked ? 1 : 0;
+    native_dpu9_avr_diag[5] = static_cast<int32_t>(__atomic_load_n(&gAvr.stretchCount, __ATOMIC_RELAXED));
+    native_dpu9_avr_diag[6] = static_cast<int32_t>(__atomic_load_n(&gAvr.unstretchCount, __ATOMIC_RELAXED));
+    native_dpu9_avr_diag[7] = static_cast<int32_t>(__atomic_load_n(&gAvr.irqUnstretchCount, __ATOMIC_RELAXED));
+    native_dpu9_avr_diag[8] = static_cast<int32_t>(gAvr.fallbackUnstretchCount);
+    native_dpu9_avr_diag[9] = static_cast<int32_t>(gAvr.bootVp);
+    native_dpu9_avr_diag[10] = static_cast<int32_t>(gAvr.avrVtotal);
+    native_dpu9_avr_diag[11] = gAvr.lastErr;
+}
+
+void avrRestoreVidCfgLocked(Dpu9State &st) {
+    if (!gAvr.vidCfgSaved || !st.io.wrDsi || !avrMmioReady()) return;
+    for (unsigned d = 0; d < 2u; ++d) {
+        st.io.wrDsi(st.io.cookie, d, kDsiVidCfg0Raw, gAvr.savedVidCfg0[d]);
+    }
+    st.io.barrier(st.io.cookie);
+}
+
+bool prepareAvrLocked(Dpu9State &st) {
+    if (!st.started || st.blanked || gAvr.blocked || !avrMmioReady() ||
+        !st.io.rdMdp || !st.io.wrMdp || !st.io.rdDsi || !st.io.wrDsi) {
+        gAvr.lastErr = -1;
+        avrSyncDiagLocked();
+        return false;
+    }
+    const uint32_t vp1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfVsyncPeriodF0);
+    const uint32_t vp2 = st.io.rdMdp(st.io.cookie, kShengIntf2Base + kIntfVsyncPeriodF0);
+    if (vp1 < kAvrMinVp || vp1 > kAvrMaxVp || vp1 != vp2) {
+        gAvr.bootVp = vp1;
+        gAvr.lastErr = -2;
+        avrSyncDiagLocked();
+        return false;
+    }
+    const uint32_t avrVt = vp1 * 2u;
+    if (!gAvr.vidCfgSaved) {
+        gAvr.savedVidCfg0[0] = st.io.rdDsi(st.io.cookie, 0u, kDsiVidCfg0Raw);
+        gAvr.savedVidCfg0[1] = st.io.rdDsi(st.io.cookie, 1u, kDsiVidCfg0Raw);
+        gAvr.vidCfgSaved = true;
+    }
+    for (unsigned d = 0; d < 2u; ++d) {
+        const uint32_t cur = st.io.rdDsi(st.io.cookie, d, kDsiVidCfg0Raw);
+        st.io.wrDsi(st.io.cookie, d, kDsiVidCfg0Raw, cur | kDsiVidCfg0Avr);
+    }
+    st.io.wrMdp(st.io.cookie, kShengIntf1Base + kIntfAvrMode, 0u);
+    st.io.wrMdp(st.io.cookie, kShengIntf1Base + kIntfAvrVtotal, avrVt);
+    st.io.wrMdp(st.io.cookie, kShengIntf2Base + kIntfAvrMode, 0u);
+    st.io.wrMdp(st.io.cookie, kShengIntf2Base + kIntfAvrVtotal, avrVt);
+    const uint32_t ctl0 = sm8550_dpu9::ctlBase(0u);
+    st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
+    st.io.barrier(st.io.cookie);
+    st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
+    st.io.barrier(st.io.cookie);
+
+    bool latched = false;
+#ifndef SHENG_DPU9_HOST_TEST
+    for (unsigned ms = 0; ms < 40u; ++ms) {
+        if ((st.io.rdMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush) & kCtlFlushIntf) == 0u) {
+            latched = true;
+            break;
+        }
+        avrDelayMs(1u);
+    }
+#else
+    latched = ((st.io.rdMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush) & kCtlFlushIntf) == 0u);
+#endif
+    if (!latched) {
+        avrRestoreVidCfgLocked(st);
+        gAvr.prepared = false;
+        gAvr.lastErr = -3;
+        avrSyncDiagLocked();
+        return false;
+    }
+    gAvr.prepared = true;
+    gAvr.bootVp = vp1;
+    gAvr.avrVtotal = avrVt;
+    gAvr.lastErr = 0;
+    __atomic_store_n(&gAvr.irqAllowed, 1u, __ATOMIC_RELEASE);
+    avrSyncDiagLocked();
+    return true;
+}
+
+void avrUnstretchSyncLocked(Dpu9State &st) {
+    if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) == 0u) return;
+    __atomic_store_n(&gAvr.leaving, 1u, __ATOMIC_RELEASE);
+    if (avrKickVblank()) {
+#ifndef SHENG_DPU9_HOST_TEST
+        for (unsigned ms = 0; ms < 25u; ++ms) {
+            if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) == 0u) {
+                avrSyncDiagLocked();
+                return;
+            }
+            avrDelayMs(1u);
+        }
+#else
+        if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) == 0u) {
+            avrSyncDiagLocked();
+            return;
+        }
+#endif
+    }
+    __atomic_store_n(&gAvr.irqAllowed, 0u, __ATOMIC_RELEASE);
+    if (st.io.rdMdp && st.io.wrMdp && avrMmioReady()) {
+#ifndef SHENG_DPU9_HOST_TEST
+        for (unsigned ms = 0; ms < 18u; ++ms) {
+            const uint32_t ln = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfLineCount);
+            if (ln >= 16u && ln <= 2032u) break;
+            avrDelayMs(1u);
+        }
+#endif
+        st.io.wrMdp(st.io.cookie, kShengIntf1Base + kIntfAvrControl, 0u);
+        st.io.wrMdp(st.io.cookie, kShengIntf2Base + kIntfAvrControl, 0u);
+        st.io.barrier(st.io.cookie);
+    }
+    __atomic_store_n(&gAvr.stretched, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAvr.leaving, 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gAvr.unstretchCount, 1u, __ATOMIC_RELAXED);
+    ++gAvr.fallbackUnstretchCount;
+    avrSyncDiagLocked();
+}
+
+void avrStretchLocked(Dpu9State &st) {
+    if (!gAvr.prepared || !avrMmioReady() || !st.io.wrMdp) return;
+    if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) != 0u) return;
+    __atomic_store_n(&gAvr.leaving, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAvr.irqAllowed, 1u, __ATOMIC_RELEASE);
+    st.io.wrMdp(st.io.cookie, kShengIntf1Base + kIntfAvrControl, 1u);
+    st.io.wrMdp(st.io.cookie, kShengIntf2Base + kIntfAvrControl, 1u);
+    st.io.barrier(st.io.cookie);
+    __atomic_store_n(&gAvr.stretched, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gAvr.stretchCount, 1u, __ATOMIC_RELAXED);
+    avrSyncDiagLocked();
+}
+
+#ifndef SHENG_DPU9_HOST_TEST
+void avrIdleCallback(thread_call_param_t, thread_call_param_t)
+#else
+void avrIdleCallback(void *, void *)
+#endif
+{
+    avrLock();
+    const int32_t mode = __atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE);
+    if (mode == 0 || gAvr.blocked || !gDpu9.started || gDpu9.blanked || !avrMmioReady()) {
+        __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
+        avrSyncDiagLocked();
+        avrUnlock();
+        return;
+    }
+    if (mode == 1) {
+        if (__atomic_load_n(&gAvr.leaving, __ATOMIC_ACQUIRE) != 0u) {
+            avrUnstretchSyncLocked(gDpu9);
+        }
+        const uint64_t now = avrNowAbs();
+        const uint64_t last = __atomic_load_n(&gAvr.lastPresentAbs, __ATOMIC_ACQUIRE);
+        if (gAvr.idleAbs != 0u && now >= last && (now - last) < gAvr.idleAbs) {
+            avrScheduleAt(last + gAvr.idleAbs);
+            avrUnlock();
+            return;
+        }
+    }
+    if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
+    if (gAvr.prepared) avrStretchLocked(gDpu9);
+    __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
+    avrSyncDiagLocked();
+    avrUnlock();
+}
+
+void avrOnPresent(Dpu9State &, uint64_t nowAbs) {
+    __atomic_store_n(&gAvr.lastPresentAbs, nowAbs, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE) != 1) return;
+    if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_exchange_n(&gAvr.leaving, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        if (!avrKickVblank()) {
+            avrScheduleAt(nowAbs);
+            __atomic_store_n(&gAvr.timerArmed, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (__atomic_exchange_n(&gAvr.timerArmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        avrScheduleAt(nowAbs + gAvr.idleAbs);
+    }
+}
+
+void avrUnblock() {
+    avrLock();
+    gAvr.blocked = false;
+    if (__atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE) >= 1) {
+        const uint64_t now = avrNowAbs();
+        __atomic_store_n(&gAvr.lastPresentAbs, now, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gAvr.timerArmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            avrScheduleAt(now + gAvr.idleAbs);
+        }
+    }
+    avrSyncDiagLocked();
+    avrUnlock();
+}
+
+void avrInit() {
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!gAvr.lock) gAvr.lock = IOLockAlloc();
+    if (!gAvr.idleCall) gAvr.idleCall = thread_call_allocate(avrIdleCallback, nullptr);
+    nanoseconds_to_absolutetime(uint64_t(kAvrIdleMs) * NSEC_PER_MSEC, &gAvr.idleAbs);
+    unsigned avrArg = 0u;
+    if (PE_parse_boot_argn("dpu-avr", &avrArg, sizeof(avrArg)) && avrArg <= 2u) {
+        __atomic_store_n(&gAvr.mode, static_cast<int32_t>(avrArg), __ATOMIC_RELEASE);
+    }
+#endif
+    avrSyncDiagLocked();
+}
+} // namespace
+
+extern "C" {
+bool sheng_dpu9_avr_on_vsync(void) {
+    if (__atomic_load_n(&gAvr.irqAllowed, __ATOMIC_ACQUIRE) == 0u) return false;
+    if (__atomic_load_n(&gAvr.leaving, __ATOMIC_ACQUIRE) == 0u) return false;
+    if (__atomic_exchange_n(&gAvr.leaving, 0u, __ATOMIC_ACQ_REL) == 0u) return false;
+    if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) == 0u || !gDpu9.io.wrMdp) return false;
+    gDpu9.io.wrMdp(gDpu9.io.cookie, kShengIntf1Base + kIntfAvrControl, 0u);
+    gDpu9.io.wrMdp(gDpu9.io.cookie, kShengIntf2Base + kIntfAvrControl, 0u);
+    gDpu9.io.barrier(gDpu9.io.cookie);
+    __atomic_store_n(&gAvr.stretched, 0u, __ATOMIC_RELEASE);
+    const uint32_t u = __atomic_fetch_add(&gAvr.unstretchCount, 1u, __ATOMIC_RELAXED) + 1u;
+    const uint32_t qi = __atomic_fetch_add(&gAvr.irqUnstretchCount, 1u, __ATOMIC_RELAXED) + 1u;
+    native_dpu9_avr_diag[2] = 0;
+    native_dpu9_avr_diag[3] = 0;
+    native_dpu9_avr_diag[6] = static_cast<int32_t>(u);
+    native_dpu9_avr_diag[7] = static_cast<int32_t>(qi);
+    return true;
+}
+
+void sheng_dpu9_avr_quiesce(void) {
+    avrLock();
+    gAvr.blocked = true;
+    avrCancelTimer();
+    __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
+    avrUnstretchSyncLocked(gDpu9);
+    __atomic_store_n(&gAvr.irqAllowed, 0u, __ATOMIC_RELEASE);
+    gAvr.prepared = false;
+    avrSyncDiagLocked();
+    avrUnlock();
+}
+
+void sheng_dpu9_avr_unblock(void) {
+    avrUnblock();
+}
+
+int32_t native_dpu9_avr_get_mode(void) {
+    return __atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE);
+}
+
+int native_dpu9_avr_set_mode(int32_t mode) {
+    if (mode < 0 || mode > 2) return -1;
+    avrLock();
+    __atomic_store_n(&gAvr.mode, mode, __ATOMIC_RELEASE);
+    if (mode == 0) {
+        avrCancelTimer();
+        __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
+        avrUnstretchSyncLocked(gDpu9);
+        __atomic_store_n(&gAvr.irqAllowed, 0u, __ATOMIC_RELEASE);
+        avrRestoreVidCfgLocked(gDpu9);
+        gAvr.prepared = false;
+        gAvr.lastErr = 0;
+    } else if (mode == 1) {
+        avrCancelTimer();
+        __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
+        if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
+        const uint64_t now = avrNowAbs();
+        __atomic_store_n(&gAvr.lastPresentAbs, now, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAvr.timerArmed, 1u, __ATOMIC_RELEASE);
+        avrScheduleAt(now + gAvr.idleAbs);
+    } else {
+        avrCancelTimer();
+        __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
+        if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
+        if (gAvr.prepared) avrStretchLocked(gDpu9);
+    }
+    avrSyncDiagLocked();
+    avrUnlock();
     return 0;
 }
 }

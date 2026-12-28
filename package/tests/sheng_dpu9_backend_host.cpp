@@ -19,12 +19,19 @@ struct MockRegs {
     uint64_t ticks = 1000u;
     uint32_t hbb = 15u;
     uint32_t barriers = 0u;
+    bool autoClearIntfFlush = false;
 };
 
 uint32_t mRdMdss(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdss[o]; }
 void     mWrMdss(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdss[o] = v; }
 uint32_t mRdMdp(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdp[o]; }
-void     mWrMdp(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdp[o] = v; }
+void     mWrMdp(void *c, uint32_t o, uint32_t v) {
+    auto *m = static_cast<MockRegs *>(c);
+    if (m->autoClearIntfFlush && o == sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush && (v & kCtlFlushIntf)) {
+        v &= ~kCtlFlushIntf;
+    }
+    m->mdp[o] = v;
+}
 uint32_t mRdDsi(void *c, unsigned i, uint32_t o) { return static_cast<MockRegs *>(c)->dsi[i][o]; }
 void     mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->dsi[i][o] = v; }
 uint64_t mNow(void *c) { return ++static_cast<MockRegs *>(c)->ticks; }
@@ -403,6 +410,70 @@ int main() {
         gHostCompPrepareFn = nullptr;
     }
 
-    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, owned UBWC companion lifecycle, multi-layer, fast-flip, NV12+QSEED4, VFP DCS)\n");
+    // 8. Static-screen DPU 9.0 AVR (120 Hz <-> 60 Hz): validation, fail-closed timeout,
+    //    VSync-edge unstretch, quiesce, and clean DSI_VID_CFG0 restore.
+    {
+        mock.autoClearIntfFlush = false;
+        mock.dsi[0][kDsiVidCfg0Raw] = 0x00100124u;
+        mock.dsi[1][kDsiVidCfg0Raw] = 0x00100124u;
+        mock.mdp[kShengIntf1Base + kIntfVsyncPeriodF0] = 1652896u;
+        mock.mdp[kShengIntf2Base + kIntfVsyncPeriodF0] = 1652896u;
+        mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+        mock.mdss[kMdssUbwcDecHwVer] = 0x40030001u;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(native_dpu9_avr_get_mode() == 0);
+
+        // Mismatched INTF vsync periods fail closed with err == -2.
+        mock.mdp[kShengIntf2Base + kIntfVsyncPeriodF0] = 1600000u;
+        assert(native_dpu9_avr_set_mode(1) == 0);
+        assert(native_dpu9_avr_diag[1] == 0 && native_dpu9_avr_diag[11] == -2);
+
+        // CTL_FLUSH bit 31 not clearing fails closed with err == -3 and restores DSI_VID_CFG0.
+        mock.mdp[kShengIntf2Base + kIntfVsyncPeriodF0] = 1652896u;
+        assert(native_dpu9_avr_set_mode(2) == 0);
+        assert(native_dpu9_avr_diag[1] == 0 && native_dpu9_avr_diag[2] == 0 && native_dpu9_avr_diag[11] == -3);
+        assert(mock.dsi[0][kDsiVidCfg0Raw] == 0x00100124u && mock.dsi[1][kDsiVidCfg0Raw] == 0x00100124u);
+
+        // Success path with auto-clearing CTL_INTF_FLUSH: force-60 mode prepares and stretches.
+        mock.autoClearIntfFlush = true;
+        assert(native_dpu9_avr_set_mode(2) == 0);
+        assert(native_dpu9_avr_diag[0] == 2 && native_dpu9_avr_diag[1] == 1 && native_dpu9_avr_diag[2] == 1);
+        assert(native_dpu9_avr_diag[9] == 1652896 && native_dpu9_avr_diag[10] == 3305792 && native_dpu9_avr_diag[11] == 0);
+        assert(mock.dsi[0][kDsiVidCfg0Raw] == (0x00100124u | kDsiVidCfg0Avr));
+        assert(mock.dsi[1][kDsiVidCfg0Raw] == (0x00100124u | kDsiVidCfg0Avr));
+        assert(mock.mdp[kShengIntf1Base + kIntfAvrMode] == 0u && mock.mdp[kShengIntf2Base + kIntfAvrMode] == 0u);
+        assert(mock.mdp[kShengIntf1Base + kIntfAvrVtotal] == 3305792u && mock.mdp[kShengIntf2Base + kIntfAvrVtotal] == 3305792u);
+        assert(mock.mdp[sm8550_dpu9::ctlBase(0u) + kCtlIntfFlush] == kCtlIntfFlushDsi);
+        assert(mock.mdp[kShengIntf1Base + kIntfAvrControl] == 1u && mock.mdp[kShengIntf2Base + kIntfAvrControl] == 1u);
+
+        // Switch to auto mode (1): present marks leaving=1 WITHOUT clearing INTF_AVR_CONTROL mid-porch.
+        assert(native_dpu9_avr_set_mode(1) == 0);
+        assert(native_dpu9_avr_diag[2] == 1 && native_dpu9_avr_diag[3] == 0);
+        assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
+        assert(native_dpu9_avr_diag[2] == 1 && native_dpu9_avr_diag[3] == 1);
+        assert(mock.mdp[kShengIntf1Base + kIntfAvrControl] == 1u && mock.mdp[kShengIntf2Base + kIntfAvrControl] == 1u);
+
+        // Next VSync edge clears INTF_AVR_CONTROL on both INTFs and counts IRQ unstretch.
+        assert(sheng_dpu9_avr_on_vsync());
+        assert(mock.mdp[kShengIntf1Base + kIntfAvrControl] == 0u && mock.mdp[kShengIntf2Base + kIntfAvrControl] == 0u);
+        assert(native_dpu9_avr_diag[2] == 0 && native_dpu9_avr_diag[3] == 0);
+        assert(native_dpu9_avr_diag[6] == 1 && native_dpu9_avr_diag[7] == 1);
+        assert(!sheng_dpu9_avr_on_vsync());
+
+        // Re-stretch via idle callback, then verify quiesce unstretches & clears prepared.
+        avrIdleCallback(nullptr, nullptr);
+        assert(native_dpu9_avr_diag[2] == 1 && mock.mdp[kShengIntf1Base + kIntfAvrControl] == 1u);
+        sheng_dpu9_avr_quiesce();
+        assert(native_dpu9_avr_diag[1] == 0 && native_dpu9_avr_diag[2] == 0 && native_dpu9_avr_diag[4] == 1);
+        assert(mock.mdp[kShengIntf1Base + kIntfAvrControl] == 0u && mock.mdp[kShengIntf2Base + kIntfAvrControl] == 0u);
+
+        // Mode 0 restores DSI_VID_CFG0 cleanly.
+        assert(native_dpu9_avr_set_mode(0) == 0);
+        assert(mock.dsi[0][kDsiVidCfg0Raw] == 0x00100124u && mock.dsi[1][kDsiVidCfg0Raw] == 0x00100124u);
+        ops->stop(ops->context);
+        mock.autoClearIntfFlush = false;
+    }
+
+    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, owned UBWC companion lifecycle, multi-layer, fast-flip, NV12+QSEED4, VFP DCS, static-screen AVR)\n");
     return 0;
 }

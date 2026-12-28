@@ -426,6 +426,9 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | 
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_als_rgb_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_als_raw_stats[10] __attribute__((weak_import));
+extern volatile uint32_t native_als_rgb_meta[4] __attribute__((weak_import));
+extern char native_als_rgb_hex[36] __attribute__((weak_import));
 extern char native_als_pkt_log[640] __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
@@ -466,6 +469,22 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, cap - at, f_alsrgb,
                      g[0], g[1], g[2], g[3], g[4],
                      g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_raw_stats) {
+    static const char f_alsraw[] BDE_DC =
+      "als-raw: n=%u acc=%u d=%x,%x,%x,%x,%x,%x,%x,%x\n";
+    const volatile uint32_t *r = native_als_raw_stats;
+    int n = snprintf(text + at, cap - at, f_alsraw,
+                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_rgb_meta) {
+    static const char f_alsrgbm[] BDE_DC =
+      "als-rgb-meta: plen=%u acc=%u cfg=%u mid=%u hex=%.32s\n";
+    const volatile uint32_t *m = native_als_rgb_meta;
+    const char *hx = (&native_als_rgb_hex) ? native_als_rgb_hex : "";
+    int n = snprintf(text + at, cap - at, f_alsrgbm, m[0], m[1], m[2], m[3], hx);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_als_pkt_log && native_als_pkt_log[0]) {
@@ -1068,6 +1087,45 @@ static int unixnu_dpu9_pcc_mode SYSCTL_HANDLER_ARGS {
 static const char d_dpu9_pcc_mode[] BDE_DC = "SM8550 DPU 9.0 PCC Night Shift mode (0=off, 1=night-shift, 2=warm-test)";
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu9_pcc_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_dpu9_pcc_mode, "I", d_dpu9_pcc_mode);
+
+extern volatile int32_t native_dpu9_avr_diag[12] __attribute__((weak_import));
+extern int32_t native_dpu9_avr_get_mode(void) __attribute__((weak_import));
+extern int native_dpu9_avr_set_mode(int32_t mode) __attribute__((weak_import));
+
+static int unixnu_dpu9_avr_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_avr_diag) return ENOTSUP;
+  char text[256];
+  const volatile int32_t *a = native_dpu9_avr_diag;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_avr[] BDE_DC =
+      "mode=%d prep=%d str=%d lvg=%d blk=%d str_cnt=%d unstr_cnt=%d irq=%d fb=%d vp=%d avr_vt=%d err=%d\n";
+  const int n = snprintf(text, sizeof text, f_avr,
+                         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_dpu9_avr_diag[] BDE_DC = "SM8550 DPU 9.0 static-screen AVR (120/60 Hz) telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_avr_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_avr_diag, "A", d_dpu9_avr_diag);
+
+static int unixnu_dpu9_avr SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_avr_get_mode || !&native_dpu9_avr_set_mode) return ENOTSUP;
+  int value = (int)native_dpu9_avr_get_mode();
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 2) return EINVAL;
+  return native_dpu9_avr_set_mode((int32_t)value) == 0 ? 0 : EIO;
+}
+static const char d_dpu9_avr[] BDE_DC = "SM8550 DPU 9.0 static-screen AVR mode (0=off, 1=auto 120/60, 2=force-60)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu9_avr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_avr, "I", d_dpu9_avr);
 
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",

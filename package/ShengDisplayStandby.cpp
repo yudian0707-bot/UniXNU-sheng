@@ -30,6 +30,10 @@ int sheng_panel_power_needs_init(void);
 int sheng_panel_power_off(void);
 int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
 extern volatile uint32_t sheng_system_sleeping;                    // ShengSleep.cpp (same board archive)
+// ShengDpu9Backend.cpp (same board archive): static-screen AVR VSync-edge unstretch & standby quiesce.
+bool sheng_dpu9_avr_on_vsync(void);
+void sheng_dpu9_avr_quiesce(void);
+void sheng_dpu9_avr_unblock(void);
 // External DP display active flag consumed by ArmCpu, CpuFreqProbe, ThermalProbe, and GpuPowerProbe
 // for clamshell guards; updated by ShengExternalDisplay on plug/unplug (linked on both macOS and iPadOS).
 volatile uint32_t native_external_display_active = 0u;
@@ -80,6 +84,7 @@ struct StandbyState {
     bool vblankEnabled;
     bool extIrqReady;
     volatile uint32_t vblankWanted;
+    volatile uint32_t avrVblankWanted;
     volatile uint32_t vblankSuspended;
     volatile uint32_t vblankFaulted;
     volatile uint32_t vblankSpurious;
@@ -474,9 +479,15 @@ void mdssVblankIrq(void *ctx) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
         __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
+        (void)sheng_dpu9_avr_on_vsync();
+        if (__atomic_exchange_n(&st->avrVblankWanted, 0u, __ATOMIC_ACQ_REL) != 0u &&
+            __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) == 0u) {
+            const uint32_t curEn = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+            wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, curEn & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        }
         void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
         void *cbCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
-        if (cb) cb(cbCtx);
+        if (__atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u && cb) cb(cbCtx);
         handled = true;
     }
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF0_VSYNC) != 0u) {
@@ -506,6 +517,11 @@ void mdssVblankIrq(void *ctx) {
     }
 }
 
+bool vblankHwWanted(const StandbyState *st) {
+    return __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&st->avrVblankWanted, __ATOMIC_ACQUIRE) != 0u;
+}
+
 void vblankApplyHw(StandbyState *st, bool enable) {
     if (!st || !st->vblankEnabled || !st->mdp.va) return;
     if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
@@ -530,7 +546,7 @@ void vblankSuspend(StandbyState *st) {
 void vblankResume(StandbyState *st) {
     if (!st || !st->vblankEnabled) return;
     __atomic_store_n(&st->vblankSuspended, 0u, __ATOMIC_RELEASE);
-    if (!st->clocksGated && st->mdp.va && __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u) {
+    if (!st->clocksGated && st->mdp.va && vblankHwWanted(st)) {
         vblankApplyHw(st, true);
     }
 }
@@ -564,12 +580,14 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks, bool forSystemSleep)
         st->audit.last_err = -20;
         return false;
     }
+    sheng_dpu9_avr_quiesce();
     vblankSuspend(st);
 
     // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) in BLLP -> 50 ms.
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_OFF, true)) {
         restoreDsiVideoRegs(st);
         vblankResume(st);
+        sheng_dpu9_avr_unblock();
         return false;
     }
     IOSleep(50);
@@ -580,6 +598,7 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks, bool forSystemSleep)
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
         restoreDsiVideoRegs(st);
         vblankResume(st);
+        sheng_dpu9_avr_unblock();
         return false;
     }
     IOSleep(120);
@@ -608,6 +627,7 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks, bool forSystemSleep)
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
         restoreDsiVideoRegs(st);
         vblankResume(st);
+        sheng_dpu9_avr_unblock();
         return false;
     }
 
@@ -726,8 +746,11 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
 
     vblankResume(st);
     // 6. Notify TouchProbe TDDI guard to confirm THP scanning is live.
-    if (!panelInitFailed && &sheng_touch_post_display_wake) {
-        sheng_touch_post_display_wake();
+    if (!panelInitFailed) {
+        sheng_dpu9_avr_unblock();
+        if (&sheng_touch_post_display_wake) {
+            sheng_touch_post_display_wake();
+        }
     }
 
     const uint64_t ms = elapsedUs(t0) / 1000ull;
@@ -1109,8 +1132,22 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
     const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
     if (prev == want) return;
     if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
-        vblankApplyHw(st, enable);
+        vblankApplyHw(st, vblankHwWanted(st));
     }
+}
+
+extern "C" bool sheng_dpu_vblank_avr_kick(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->vblankEnabled || !st->mdp.va || st->clocksGated ||
+        __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    __atomic_store_n(&st->avrVblankWanted, 1u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) == 0u) {
+        vblankApplyHw(st, true);
+    }
+    return true;
 }
 
 extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {

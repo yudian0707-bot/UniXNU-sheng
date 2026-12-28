@@ -25,6 +25,12 @@ volatile uint32_t native_als_ev_stats[16];
 /* [0] rgb_suid.low lo32, [1] rgb_suid.high lo32, [2] rgb_enabled, [3] rgb_samples,
  * [4] rgb_data_count, [5..15] raw IEEE-754 float bits data_bits[0..10] from stk3bcx "rgb". */
 volatile uint32_t native_als_rgb_stats[16];
+/* [0] als_data_count, [1] als_accuracy, [2..9] raw ambient_light data_bits[0..7] */
+volatile uint32_t native_als_raw_stats[10];
+/* [0] rgb_ev_plen, [1] rgb_accuracy, [2] rgb_cfg_mode (0=on_change, 1=1Hz stream), [3] rgb_first_msg_id */
+volatile uint32_t native_als_rgb_meta[4];
+/* First 16 bytes (32 hex chars) of latest rgb sensor event raw protobuf payload */
+char native_als_rgb_hex[36];
 char native_als_pkt_log[640];
 static uint32_t gAlsPktPos;
 static uint32_t gAlsPktCount;
@@ -53,6 +59,7 @@ typedef struct {
     uint8_t sensor_enabled;
     uint8_t has_rgb_suid;
     uint8_t rgb_enabled;
+    uint8_t rgb_cfg_hz;
     QshSuid als_suid;
     QshSuid rgb_suid;
     ShengAlsController ctrl;
@@ -174,8 +181,16 @@ static void send_enable(void)
 static void send_rgb_enable(void)
 {
     uint8_t pb[128];
+    size_t n = 0u;
     if (!gAls.svc_up || !gAls.has_rgb_suid || gAls.rgb_enabled) return;
-    const size_t n = qsh_pb_encode_on_change_enable(pb, sizeof pb, gAls.rgb_suid);
+    if (gAls.rgb_cfg_hz != 0u) {
+        n = qsh_pb_encode_sensor_cfg_ex(pb, sizeof pb, gAls.rgb_suid, 0x3f800000u,
+                                        QSH_CLIENT_PROC_SSC, QSH_DELIVERY_NO_WAKEUP);
+        native_als_rgb_meta[2] = 1u;
+    } else {
+        n = qsh_pb_encode_on_change_enable(pb, sizeof pb, gAls.rgb_suid);
+        native_als_rgb_meta[2] = 0u;
+    }
     if (!n || send_pb(pb, n) != 0) return;
     gAls.rgb_enabled = 1;
     native_als_rgb_stats[2] = 1u;
@@ -263,6 +278,19 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_rgb_stats[4] = ev.data_count;
         const uint32_t n = ev.data_count < 11u ? ev.data_count : 11u;
         for (uint32_t i = 0; i < n; ++i) native_als_rgb_stats[5u + i] = ev.data_bits[i];
+        if (ev.ev_count >= 1u) {
+            static const char hex[] = "0123456789abcdef";
+            const uint32_t plen = ev.ev_plens[0];
+            const uint32_t cpy = plen < 16u ? plen : 16u;
+            native_als_rgb_meta[0] = plen;
+            for (uint32_t i = 0; i < cpy; ++i) {
+                native_als_rgb_hex[i * 2u] = hex[ev.ev_pay[0][i] >> 4];
+                native_als_rgb_hex[i * 2u + 1u] = hex[ev.ev_pay[0][i] & 0xfu];
+            }
+            native_als_rgb_hex[cpy * 2u] = '\0';
+        }
+        native_als_rgb_meta[1] = ev.accuracy;
+        native_als_rgb_meta[3] = ev.last_msg_id;
         return;
     }
 
@@ -274,6 +302,13 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         if (!active) {
             native_als_stats[12]++;
             return;
+        }
+        native_als_raw_stats[0] = ev.data_count;
+        native_als_raw_stats[1] = ev.accuracy;
+        {
+            const uint32_t rn = ev.data_count < 8u ? ev.data_count : 8u;
+            for (uint32_t i = 0; i < rn; ++i) native_als_raw_stats[2u + i] = ev.data_bits[i];
+            for (uint32_t i = rn; i < 8u; ++i) native_als_raw_stats[2u + i] = 0u;
         }
         uint32_t mlux = 0;
         if (!qsh_f32_bits_to_millilux(ev.data_bits[0], &mlux)) {
@@ -360,10 +395,14 @@ void sheng_als_notify_display(int active)
 void sheng_als_attach(void)
 {
     uint32_t mode = 0u;
+    uint32_t rgb_hz = 0u;
     if (&PE_parse_boot_argn) PE_parse_boot_argn("als", &mode, (int)sizeof mode);
+    if (&PE_parse_boot_argn) PE_parse_boot_argn("als-rgb-hz", &rgb_hz, (int)sizeof rgb_hz);
     if (mode > 2u) mode = 0u;
+    if (rgb_hz > 1u) rgb_hz = 1u;
     gAls = (ShengAlsState){0};
     gAls.mode = mode;
+    gAls.rgb_cfg_hz = (uint8_t)rgb_hz;
     gAls.display_active = 1u;
     sheng_als_ctrl_init(&gAls.ctrl);
     native_als_stats[0] = (int32_t)mode;
@@ -372,6 +411,10 @@ void sheng_als_attach(void)
     native_als_stats[14] = 1;
     for (unsigned i = 0; i < 16u; ++i) native_als_ev_stats[i] = 0u;
     for (unsigned i = 0; i < 16u; ++i) native_als_rgb_stats[i] = 0u;
+    for (unsigned i = 0; i < 10u; ++i) native_als_raw_stats[i] = 0u;
+    for (unsigned i = 0; i < 4u; ++i) native_als_rgb_meta[i] = 0u;
+    native_als_rgb_meta[2] = rgb_hz;
+    native_als_rgb_hex[0] = '\0';
     gAlsPktPos = 0u;
     gAlsPktCount = 0u;
     native_als_pkt_log[0] = '\0';

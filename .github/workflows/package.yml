@@ -238,7 +238,18 @@ jobs:
 
       - name: verify QcomIris and GPU DCVS host tests
         run: |
+          python3 device/scripts/check-boot-watchdog-policy.py
+          python3 device/scripts/check-vmm-hide-policy-host.py
+          python3 device/scripts/check-gpu-power-host.py
+          python3 device/scripts/check-display-standby-host.py
+          python3 device/scripts/check-qsh-als-host.py
           python3 device/scripts/check-gpu-dcvs-policy-host.py
+          git init -q UniXNU-sm8550-common
+          git -C UniXNU-sm8550-common remote add origin https://github.com/UniXNU/UniXNU-sm8550-common.git
+          git -C UniXNU-sm8550-common fetch -q --depth 1 origin 507be685956d29a7e0f256f44547b732618c5375
+          git -C UniXNU-sm8550-common checkout -q FETCH_HEAD
+          python3 device/scripts/check-dpu9-backend-host.py
+          rm -rf UniXNU-sm8550-common
           ARM_SMMU_4K_DIR="$(pwd)/UniXNU/kits/ArmSmmu4K" sh device/drivers/QcomIris/tools/check.sh
 
       - name: tools
@@ -386,6 +397,30 @@ jobs:
             args+=(--init-data)
           fi
           scripts/package.sh "${args[@]}"
+
+      - name: dump IOHIDEvent color symbols (for Stage A3 True Tone)
+        if: success()
+        run: |
+          python3 - <<'PY' || true
+          import pathlib, re, sys
+          kc = pathlib.Path('UniXNU/out/ipsw/26C5035r/kernelcache.decompressed')
+          if not kc.is_file():
+              print('no kernelcache.decompressed found')
+              sys.exit(0)
+          sys.path.insert(0, str(pathlib.Path('UniXNU/kits/XnuPrelink').resolve()))
+          from kc_image import Image
+          raw = kc.read_bytes()
+          img = Image(raw)
+          hid = Image(raw, img.entries['com.apple.iokit.IOHIDFamily'][1])
+          pat = re.compile(r'IOHIDEvent.*(ambientLightSensorEvent|setDoubleValue|setIntegerValue|setFloatValue|setPhase)')
+          hits = []
+          for va, names in hid.symbols().items():
+              for name in names:
+                  if pat.search(name):
+                      hits.append((name, hex(va)))
+          for name, va in sorted(set(hits)):
+              print(f'{va} {name}')
+          PY
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
