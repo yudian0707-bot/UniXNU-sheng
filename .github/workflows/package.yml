@@ -431,19 +431,54 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
           TURNIP_RUN_ID: ${{ inputs.turnip_bundle_run_id }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
         run: |
           python3 - <<'PY'
-          import os, pathlib, re, struct, subprocess, sys, tarfile, tempfile
+          import hashlib, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile, tomllib
 
           work = pathlib.Path(os.environ['WORK_DIR']).resolve()
           core = pathlib.Path('UniXNU').resolve()
           device = pathlib.Path('device').resolve()
+          uefi = pathlib.Path('uefi-sheng').resolve()
+          payload_in = work / 'payload/payload.img'
           boot_in = work / 'boot/boot-12gb.img'
           boot_out = work / 'boot/boot-12gb-turnip.img'
+          if not payload_in.is_file():
+              raise SystemExit(f'Missing {payload_in}')
           if not boot_in.is_file():
               raise SystemExit(f'Missing {boot_in}')
-          sys.path.insert(0, str(core / 'scripts'))
-          from unixnu import ramdisk as codec
+          payload_size = payload_in.stat().st_size
+          if not payload_size or payload_size % 512:
+              raise SystemExit(f'Invalid FAT payload size: {payload_size}')
+
+          def add_kernel_arg(text, arg):
+              key = arg.split('=', 1)[0]
+              blocks = re.split(r'(?m)(?=^\[\[entry\]\]\s*$)', text)
+              changed = 0
+              for idx, block in enumerate(blocks):
+                  if not block.startswith('[[entry]]'):
+                      continue
+                  entry = tomllib.loads(block)['entry'][0]
+                  if entry.get('type') != 'xnu':
+                      continue
+                  values = [v for v in entry.get('args', '').split() if v.split('=', 1)[0] != key]
+                  values.append(arg)
+                  line = ' '.join(values)
+                  if len(line.encode()) >= 1000:
+                      raise SystemExit(f'XNU arguments use {len(line.encode())} bytes; maximum is 999')
+                  block, count = re.subn(
+                      r'(?m)^args[ \t]*=[ \t]*"(?:\\.|[^"\\])*"[ \t]*$',
+                      lambda _: 'args = ' + json.dumps(line),
+                      block,
+                  )
+                  if count != 1:
+                      raise SystemExit('Expected one quoted args value per XNU entry')
+                  blocks[idx] = block
+                  changed += 1
+                  print(f'Updated XNU entry args ({len(line.encode())} B): {arg}')
+              if not changed:
+                  raise SystemExit('payload unixnu.toml has no XNU entry')
+              return ''.join(blocks)
 
           with tempfile.TemporaryDirectory(prefix='turnip-stage-') as td:
               t = pathlib.Path(td)
@@ -468,24 +503,10 @@ jobs:
               dylib = bundle / 'Contents/Resources/libAdrenoCompiler.dylib'
               if not exe.is_file() or not dylib.is_file():
                   raise SystemExit(f'Incomplete TurnipMetal.bundle at {bundle}')
+              os.chmod(exe, 0o755)
+              os.chmod(dylib, 0o755)
 
-              # Decode ramdisk FAT from boot-12gb.img and locate exact gpuaddon & trustcache entries.
-              blob = boot_in.read_bytes()
-              if blob[:8] != b'ANDROID!':
-                  raise SystemExit('Expected ANDROID! boot image')
-              kernel_size, _, ramdisk_size, _, _, _, _, page, version, _ = struct.unpack_from('<10I', blob, 8)
-              if version != 0 or page < 2048 or page & (page - 1):
-                  raise SystemExit('Unsupported Android boot image header')
-              align = lambda n: (n + page - 1) // page * page
-              raw_rd = t / 'raw-ramdisk.img'
-              raw_rd.write_bytes(blob[page + align(kernel_size):page + align(kernel_size) + ramdisk_size])
-              fat = t / 'decoded.img'
-              if codec.packed(raw_rd):
-                  codec.decode(raw_rd, fat, core)
-              else:
-                  fat = raw_rd
-
-              listing = subprocess.check_output(['mdir', '-i', str(fat), '-b', '-/', '::/EFI/UniXNU/Payloads'], text=True)
+              listing = subprocess.check_output(['mdir', '-i', str(payload_in), '-b', '-/', '::/EFI/UniXNU/Payloads'], text=True)
               entries = [line.strip().lstrip(':/') for line in listing.splitlines() if line.strip() and not line.strip().endswith('/')]
               print('FAT Payloads entries:', entries)
               addon_hits = [e for e in entries if e.lower().endswith('gpuaddon')]
@@ -494,17 +515,21 @@ jobs:
                   raise SystemExit(f'Expected 1 gpuaddon and 1 trustcache entry, got addon={addon_hits} trust={trust_hits}')
               addon_fat, trust_fat = addon_hits[0], trust_hits[0]
 
-              addon_in, addon_out = t / 'gpuaddon.in', t / 'gpuaddon.out'
-              trust_in, trust_out = t / 'trust.in', t / 'trust.out'
-              subprocess.run(['mcopy', '-i', str(fat), '::/' + addon_fat, str(addon_in)], check=True)
-              subprocess.run(['mcopy', '-i', str(fat), '::/' + trust_fat, str(trust_in)], check=True)
+              files_dir = t / 'files'
+              files_dir.mkdir()
+              subprocess.run(['mcopy', '-s', '-i', str(payload_in), '::*', str(files_dir)], check=True)
 
+              addon_path = files_dir / addon_fat
+              trust_path = files_dir / trust_fat
+              addon_out = t / 'gpuaddon.out'
+              trust_out = t / 'trust.out'
               subprocess.run(
                   [sys.executable, str(core / 'scripts/addon-add-dir.py'),
-                   str(addon_in), str(addon_out),
+                   str(addon_path), str(addon_out),
                    'GPUBundles/TurnipMetal.bundle', str(bundle)],
                   check=True,
               )
+              shutil.copyfile(addon_out, addon_path)
 
               cdhashes = []
               for macho in (exe, dylib):
@@ -518,26 +543,53 @@ jobs:
 
               subprocess.run(
                   [sys.executable, str(core / 'scripts/trust-append-module.py'),
-                   str(trust_in), str(trust_out), *cdhashes],
+                   str(trust_path), str(trust_out), *cdhashes],
                   check=True,
               )
+              shutil.copyfile(trust_out, trust_path)
+
+              toml_path = files_dir / 'EFI/UniXNU/unixnu.toml'
+              if not toml_path.is_file():
+                  raise SystemExit(f'Missing {toml_path}')
+              toml_path.write_text(add_kernel_arg(toml_path.read_text(), 'gpu-turnip=1'))
+
+              payload_turnip = t / 'payload-turnip.img'
+              sectors = payload_size // 512
+              subprocess.run(
+                  ['mformat', '-C', '-F', '-T', str(sectors), '-v', 'SHENGESP', '-N', '53484e47', '-i', str(payload_turnip), '::'],
+                  check=True,
+              )
+              for entry in sorted(files_dir.iterdir()):
+                  subprocess.run(['mcopy', '-i', str(payload_turnip), '-s', '-Q', '-m', str(entry), '::/'], check=True)
 
               if boot_out.exists():
                   boot_out.unlink()
+              env = dict(os.environ)
+              env.update({
+                  'UNIXNU_PAGE_SIZE': '16384',
+                  'UNIXNU_GPU_BACKEND': 'native',
+                  'SHENG_RAM_GB': '12',
+                  'UNIXNU_FIRMWARE_DEFINES': 'SHENG_RAM_GB=12',
+              })
               subprocess.run(
-                  [sys.executable, str(device / 'scripts/repack-sheng-boot.py'),
-                   str(boot_in), str(boot_out),
-                   '--core', str(core),
-                   '--payload-file', f'{addon_out}={addon_fat}',
-                   '--payload-file', f'{trust_out}={trust_fat}',
-                   '--kernel-arg', 'gpu-turnip=1'],
+                  [sys.executable, str(core / 'unixnu'), 'bootimg',
+                   '-D', str(device),
+                   '--os', 'macos-27',
+                   '--uefi', str(uefi),
+                   '--ramdisk', str(payload_turnip),
+                   '-o', str(boot_out)],
+                  env=env,
                   check=True,
               )
 
-          size = boot_out.stat().st_size
-          print(f'Emitted {boot_out}: {size} bytes')
-          if size > 202375168:
-              raise SystemExit(f'boot-12gb-turnip.img exceeds 202375168 bytes ({size})')
+          if not boot_in.is_file() or not boot_out.is_file():
+              raise SystemExit(f'Missing output boot images: in={boot_in.is_file()} out={boot_out.is_file()}')
+          for label, p in (('boot-12gb.img', boot_in), ('boot-12gb-turnip.img', boot_out)):
+              size = p.stat().st_size
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              print(f'{label}: {size} bytes sha256 {digest}')
+          if boot_out.stat().st_size > 202375168:
+              raise SystemExit(f'boot-12gb-turnip.img exceeds 202375168 bytes ({boot_out.stat().st_size})')
           PY
 
       - name: dump IOHIDEvent color symbols (for Stage A3 True Tone)
