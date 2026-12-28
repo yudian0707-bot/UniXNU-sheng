@@ -1,7 +1,7 @@
-diff --git a/boot/adt/unixnu/devicetree.py b/boot/adt/unixnu/devicetree.py
---- a/boot/adt/unixnu/devicetree.py
-+++ b/boot/adt/unixnu/devicetree.py
-@@ -399,7 +399,7 @@
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -440,7 +440,7 @@
      if len(set(names)) != len(names):
          raise Error('Exported ADT hardware names must be unique')
      base, size = arm_io_window(hardware)
