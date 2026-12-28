@@ -203,6 +203,7 @@ def main():
                              ('compatible-device-fallback', b'iPad6,7\0'),
                              ('thin-bezel', struct.pack('<I', 1))] if args.ipad_identity else [] )]),
         node('arm-io', [('device_type', b'arm-io\0'),
+                        ('compatible', b'arm-io,vmapple\0'),
                         ('#address-cells', struct.pack('<I', 2)),
                         ('#size-cells', struct.pack('<I', 2)),
                         ('ranges', struct.pack('<QQQ', 0, ARMIO_BASE, 0x08000000))],

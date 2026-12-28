@@ -154,6 +154,14 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
         cfg.display_wake = true;
     }
 
+    if (power_mode == SHENG_GPU_PM_HIGH_POWER) {
+        if (cfg.floor < 4u) cfg.floor = 4u;               /* >= 401 MHz */
+        if (cfg.active_floor < 7u) cfg.active_floor = 7u; /* >= 615 MHz */
+        if (cfg.idle_ns < 400000000ull) cfg.idle_ns = 400000000ull;
+        if (cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_OFF)
+            cfg.display_wake = (!panel_off && thermal_level == 0u);
+    }
+
     if (power_mode == SHENG_GPU_PM_LOW_POWER) {
         cfg.floor = 1u;
         if (cfg.active_floor > 3u) cfg.active_floor = 3u;

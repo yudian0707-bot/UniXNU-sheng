@@ -135,7 +135,7 @@ void testThermalCooldownToL1AndPressureCeilings() {
         const auto cfg = sheng_gpu_dcvs_effective_config(&base, SHENG_GPU_PM_HIGH_POWER, false, lvl);
         CHECK(cfg.max_level == decoupledMax[lvl]);
         if (lvl <= 2) {
-            CHECK(cfg.floor == base.floor && cfg.active_floor == base.active_floor && cfg.allow_boost);
+            CHECK(cfg.floor == 4 && cfg.active_floor == 7 && cfg.idle_ns >= 400000000ull && cfg.allow_boost);
         } else {
             CHECK(cfg.floor == 1 && cfg.active_floor == 1 && !cfg.allow_boost);
         }
@@ -227,12 +227,18 @@ void testDesktopAwareTriStateDisplayWake() {
     d = sheng_gpu_dcvs_decide(&game, &in, &st);
     CHECK(d.want == 3 && !d.display_boosted);
 
-    // Mode 1 also suppressed under LPM, HIGH_POWER, panel_off, and thermal_level >= 1.
+    // Mode 1 suppressed under LPM, panel_off, and thermal_level >= 1; enabled in HIGH_POWER at nominal temp.
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false).display_wake);
-    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, false).display_wake);
+    const auto hpDesk = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, false);
+    const auto hpGame = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, true);
+    CHECK(hpDesk.display_wake && hpDesk.floor == 4 && hpDesk.active_floor == 7 && hpDesk.idle_ns == 400000000ull);
+    CHECK(hpGame.display_wake && hpGame.floor == 4 && hpGame.active_floor == 7 && hpGame.idle_ns == 400000000ull);
+    const auto hpOff = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, true, 0, false);
+    CHECK(hpOff.floor == 1 && hpOff.active_floor == 1 && hpOff.max_level == 3 && !hpOff.display_wake);
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, true, 0, false).display_wake);
     for (uint32_t lvl = 1; lvl <= 4; ++lvl) {
         CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, lvl, false).display_wake);
+        CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, lvl, false).display_wake);
     }
 
     // Rollback mode 0 (OFF): always disabled even on nominal AUTO desktop.
@@ -260,6 +266,36 @@ void testDesktopAwareTriStateDisplayWake() {
     sheng_gpu_dcvs_set_display_wake_mode(&base, 99u);
     CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_ALWAYS && base.display_wake);
 }
+
+void testStage5BootDefaultsAndHighPower() {
+    auto base = sheng_gpu_dcvs_make_config(1, 5, 250, true, 95, 5);
+    sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+    const auto effAuto = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, true);
+    CHECK(effAuto.floor == 1 && effAuto.active_floor == 5 && effAuto.idle_ns == 250000000ull);
+    ShengGpuDcvsState st = {};
+    auto in = makeIn(1);
+    in.disp_age_ns = UINT64_MAX;
+    auto d = sheng_gpu_dcvs_decide(&effAuto, &in, &st);
+    CHECK(d.want == 5 && d.reason == 7);
+
+    in = makeIn(5);
+    in.span_active = 0; in.active = false; in.busy_active = false; in.sum_busy = 0; in.quiet_ns = 250000000ull;
+    d = sheng_gpu_dcvs_decide(&effAuto, &in, &st);
+    CHECK(d.want == 1 && d.rested && d.reason == 4);
+
+    const auto effHp = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, true);
+    CHECK(effHp.floor == 4 && effHp.active_floor == 7 && effHp.idle_ns == 400000000ull && effHp.display_wake);
+    st = {};
+    in = makeIn(1);
+    in.disp_age_ns = UINT64_MAX;
+    d = sheng_gpu_dcvs_decide(&effHp, &in, &st);
+    CHECK(d.want == 7 && d.reason == 7);
+
+    // GPU die cooldown to L1 still applies in HIGH_POWER at >= 95 C.
+    in.gpu_mc = 95000;
+    d = sheng_gpu_dcvs_decide(&effHp, &in, &st);
+    CHECK(d.want == 1 && d.cooling_sample && st.cooling);
+}
 } // namespace
 
 int main() {
@@ -267,6 +303,7 @@ int main() {
     testPanelOffPolicy();
     testThermalCooldownToL1AndPressureCeilings();
     testDesktopAwareTriStateDisplayWake();
+    testStage5BootDefaultsAndHighPower();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_extended_host: %d failures\n", gFails);
         return 1;

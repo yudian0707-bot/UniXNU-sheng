@@ -2902,8 +2902,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
     ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 1),
-        bootArg("gpu-dcvs-active-min", 1),
-        bootArg("gpu-dcvs-idle-ms", 80),
+        bootArg("gpu-dcvs-active-min", 5),
+        bootArg("gpu-dcvs-idle-ms", 250),
         displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));

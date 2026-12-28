@@ -228,6 +228,11 @@ jobs:
           nm /tmp/corefp-qsort-check/bin/unixnu-corefp-helper | grep -q '_corefp_tramp_qsort'
           rm -rf /tmp/corefp-qsort-check
 
+      - name: verify QcomIris and GPU DCVS host tests
+        run: |
+          python3 device/scripts/check-gpu-dcvs-policy-host.py
+          ARM_SMMU_4K_DIR="$(pwd)/UniXNU/kits/ArmSmmu4K" sh device/drivers/QcomIris/tools/check.sh
+
       - name: tools
         run: |
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
