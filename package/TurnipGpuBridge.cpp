@@ -2,13 +2,14 @@
 // Board bridge connecting UniXNU-sheng (SM8550 / Adreno 740, 16 KiB CPU / 4 KiB GPU hybrid)
 // to TurnipMetal/kernel/ behind opt-in boot-arg gpu-turnip=1.
 #include "TurnipGpuBridge.h"
+#include "ArmSmmu4K.h"
+#include "ArmSmmu4KMmio.h"
+#include "ArmSmmu4KProgram.h"
+#include "ArmSmmu4KStreams.h"
 #include "GpuDevice.h"
 #include "GpuUserClient.h"
 #include "A740Regs.h"
 #include "A740Rings.h"
-#include "ArmSmmu4KMmio.h"
-#include "ArmSmmu4KProgram.h"
-#include "ArmSmmu4KStreams.h"
 #include "NativeAdrenoPwrup.h"
 #include "GpuIfpc.h"
 
@@ -30,15 +31,15 @@
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
+kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void turnip_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_TurnipAccelerator.cpp");
 IOService *turnip_accelerator_allocate(void);
 unsigned turnip_accelerator_instance_size(void);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak));
 IOService *native_adreno_published_service(void) __attribute__((weak));
-}
-
 SYSCTL_DECL(_machdep);
+}
 
 namespace {
 // Verified A740 register dword offsets from Adreno740/NativeAdrenoA740HwInit.h.
