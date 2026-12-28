@@ -301,9 +301,11 @@ struct Dpu9State {
 
 Dpu9State gDpu9;
 
+#ifndef SHENG_DPU9_HOST_TEST
 void dpu9InitPccLock();
-void dpu9ReplayPcc(Dpu9State &st);
 void avrInit();
+#endif
+void dpu9ReplayPcc(Dpu9State &st);
 void avrOnPresent(Dpu9State &st, uint64_t nowAbs);
 void avrUnblock();
 extern "C" void sheng_dpu9_avr_quiesce(void);
@@ -1497,8 +1499,8 @@ void applyPccLocked(Dpu9State &st) {
     native_dpu9_pcc_diag[7] = q32ToMilli(eff.m.q[8]);
 }
 
-void dpu9InitPccLock() {
 #ifndef SHENG_DPU9_HOST_TEST
+void dpu9InitPccLock() {
     if (!gPccLock) gPccLock = IOLockAlloc();
     unsigned pccArg = 1u;
     if (PE_parse_boot_argn("dpu-pcc", &pccArg, sizeof(pccArg)) && pccArg <= 2u) {
@@ -1507,8 +1509,8 @@ void dpu9InitPccLock() {
         native_dpu9_pcc_diag[0] = gPcc.mode;
         pccUnlock();
     }
-#endif
 }
+#endif
 
 void dpu9ReplayPcc(Dpu9State &st) {
     pccLock();
@@ -1647,7 +1649,6 @@ void avrCancelTimer() {
 #else
 void avrLock() {}
 void avrUnlock() {}
-void avrDelayMs(unsigned) {}
 bool avrMmioReady() { return true; }
 bool avrKickVblank() { return true; }
 uint64_t avrNowAbs() { return gDpu9.io.nowAbs ? gDpu9.io.nowAbs(gDpu9.io.cookie) : 0u; }
@@ -1856,8 +1857,8 @@ void avrUnblock() {
     avrUnlock();
 }
 
-void avrInit() {
 #ifndef SHENG_DPU9_HOST_TEST
+void avrInit() {
     if (!gAvr.lock) gAvr.lock = IOLockAlloc();
     if (!gAvr.idleCall) gAvr.idleCall = thread_call_allocate(avrIdleCallback, nullptr);
     nanoseconds_to_absolutetime(uint64_t(kAvrIdleMs) * NSEC_PER_MSEC, &gAvr.idleAbs);
@@ -1865,9 +1866,9 @@ void avrInit() {
     if (PE_parse_boot_argn("dpu-avr", &avrArg, sizeof(avrArg)) && avrArg <= 2u) {
         __atomic_store_n(&gAvr.mode, static_cast<int32_t>(avrArg), __ATOMIC_RELEASE);
     }
-#endif
     avrSyncDiagLocked();
 }
+#endif
 } // namespace
 
 extern "C" {
