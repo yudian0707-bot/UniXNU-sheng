@@ -32,6 +32,7 @@ bool sheng_turnip_gpu_ring_pending(void);
 uint32_t sheng_turnip_gpu_submit_count(void);
 bool sheng_turnip_gpu_query_fences(uint32_t *issued, uint32_t *retired);
 void sheng_turnip_gpu_register_display_wake(void (*cb)(void *), void *ctx);
+size_t sheng_turnip_gpu_describe(char *out, size_t size);
 
 #ifdef __cplusplus
 }

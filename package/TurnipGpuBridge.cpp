@@ -26,8 +26,6 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
-#include <sys/errno.h>
-#include <sys/sysctl.h>
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -38,7 +36,6 @@ unsigned turnip_accelerator_instance_size(void);
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak));
 IOService *native_adreno_published_service(void) __attribute__((weak));
-SYSCTL_DECL(_machdep);
 }
 
 namespace {
@@ -301,22 +298,7 @@ bool setOsDataU32(IOService *svc, const char *key, uint32_t value)
     return ok;
 }
 
-extern "C" int shengTurnipSysctlHandler SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp, arg1, arg2)
-    if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) return ENOENT;
-    char text[2048];
-    const size_t n = gTurnipDevice.describe(text, sizeof(text));
-    const size_t len = n < sizeof(text) ? n : sizeof(text) - 1u;
-    return SYSCTL_OUT(req, text, len + 1u);
-}
-
 } // namespace
-
-static const char d_sheng_turnip_gpu[] __attribute__((section("__DATA_CONST,__const"))) =
-    "TurnipMetal A740 GPU status";
-SYSCTL_PROC(_machdep, OID_AUTO, sheng_turnip_gpu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            nullptr, 0, shengTurnipSysctlHandler, "A", d_sheng_turnip_gpu);
 
 extern "C" {
 
@@ -710,6 +692,15 @@ void sheng_turnip_gpu_register_display_wake(void (*cb)(void *), void *ctx)
 {
     __atomic_store_n(&gDisplayWakeCtx, ctx, __ATOMIC_RELAXED);
     __atomic_store_n(&gDisplayWakeCb, cb, __ATOMIC_RELEASE);
+}
+
+size_t sheng_turnip_gpu_describe(char *out, size_t size)
+{
+    if (!out || !size || __atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) return 0u;
+    const size_t n = gTurnipDevice.describe(out, size);
+    const size_t len = n < size ? n : size - 1u;
+    out[len] = '\0';
+    return len;
 }
 
 } // extern "C"

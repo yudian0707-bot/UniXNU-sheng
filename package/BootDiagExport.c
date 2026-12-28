@@ -1175,6 +1175,22 @@ static const char d_dpu9_refresh[] BDE_DC = "SM8550 DPU 9.0 NT36532E seamless re
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu9_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_dpu9_refresh, "I", d_dpu9_refresh);
 
+extern size_t sheng_turnip_gpu_describe(char *out, size_t size) __attribute__((weak_import));
+
+static int unixnu_turnip_gpu SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_turnip_gpu_describe) return ENOENT;
+  char *text = (char *)IOMallocData(2048);
+  if (!text) return ENOMEM;
+  const size_t len = sheng_turnip_gpu_describe(text, 2048);
+  const int error = len ? SYSCTL_OUT(req, text, len + 1) : ENOENT;
+  IOFreeData(text, 2048);
+  return error;
+}
+static const char d_turnip_gpu[] BDE_DC = "TurnipMetal A740 GPU status";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_turnip_gpu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_turnip_gpu, "A", d_turnip_gpu);
+
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);
