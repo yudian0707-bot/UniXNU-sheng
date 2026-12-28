@@ -1830,12 +1830,14 @@ void avrIdleCallback(void *, void *)
 void avrOnPresent(Dpu9State &, uint64_t nowAbs) {
     __atomic_store_n(&gAvr.lastPresentAbs, nowAbs, __ATOMIC_RELEASE);
     if (__atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE) != 1) return;
-    if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) != 0u &&
-        __atomic_exchange_n(&gAvr.leaving, 1u, __ATOMIC_ACQ_REL) == 0u) {
-        if (!avrKickVblank()) {
-            avrScheduleAt(nowAbs);
-            __atomic_store_n(&gAvr.timerArmed, 1u, __ATOMIC_RELEASE);
-            return;
+    if (__atomic_load_n(&gAvr.stretched, __ATOMIC_ACQUIRE) != 0u) {
+        native_dpu9_avr_diag[3] = 1;
+        if (__atomic_exchange_n(&gAvr.leaving, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            if (!avrKickVblank()) {
+                avrScheduleAt(nowAbs);
+                __atomic_store_n(&gAvr.timerArmed, 1u, __ATOMIC_RELEASE);
+                return;
+            }
         }
     }
     if (__atomic_exchange_n(&gAvr.timerArmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
