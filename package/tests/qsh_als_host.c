@@ -622,7 +622,7 @@ static void test_stk3bcx_color(void)
     /* Matrix threshold selection: mat_0 (IR/G >= 4.0), mat_2 (1.2..3.2), mat_4 (< 0.07). */
     (void)sheng_als_stk3bcx_compute(100000u, f32_bits(4500.0f), f32_bits(700.0f), f32_bits(1000.0f), f32_bits(700.0f), &cs);
     CHECK(cs.mat_idx == 0u || cs.valid == 0u);
-    CHECK(sheng_als_stk3bcx_compute(100000u, f32_bits(1500.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 1);
+    CHECK(sheng_als_stk3bcx_compute(100000u, f32_bits(2000.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 1);
     CHECK(cs.mat_idx == 2u && cs.cct >= 1500.0 && cs.cct <= 15000.0);
     CHECK(sheng_als_stk3bcx_compute(100000u, f32_bits(20.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 1);
     CHECK(cs.mat_idx == 4u && cs.cct >= 1500.0 && cs.cct <= 15000.0);
