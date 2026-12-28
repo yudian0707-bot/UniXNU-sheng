@@ -92,6 +92,11 @@ static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
 #define SHENG_DSI_XML_CTRL              0x000u
 #define SHENG_DSI_XML_STATUS0           0x004u
 #define SHENG_DSI_XML_VID_CFG0          0x00cu
+#define SHENG_DSI_XML_ACTIVE_H          0x020u
+#define SHENG_DSI_XML_ACTIVE_V          0x024u
+#define SHENG_DSI_XML_TOTAL             0x028u
+#define SHENG_DSI_XML_ACTIVE_HSYNC      0x02cu
+#define SHENG_DSI_XML_VSYNC_VPOS        0x034u
 #define SHENG_DSI_XML_CMD_DMA_CTRL      0x038u
 #define SHENG_DSI_XML_DMA_BASE          0x044u
 #define SHENG_DSI_XML_DMA_LEN           0x048u
@@ -102,6 +107,8 @@ static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
 #define SHENG_DSI_XML_RESET             0x114u
 #define SHENG_DSI_XML_CLK_CTRL          0x118u
 #define SHENG_DSI_XML_CLK_STATUS        0x11cu
+#define SHENG_DSI_XML_TIMING_FLUSH      0x1e0u
+#define SHENG_DSI_XML_TIMING_DB         0x1e4u
 
 // DSI_CTRL bits (dsi.xml; live sheng bootloader value: 0x1f7).
 #define SHENG_DSI_CTRL_ENABLE           (1u << 0)
@@ -154,6 +161,7 @@ static inline uint32_t sheng_dsi_intr_clear_word(uint32_t cur_intr, uint32_t cle
 // MIPI DSI DCS short write data types and MSM DSI 6G DMA header flags (dsi_host.c:dsi_cmd_dma_add).
 #define SHENG_MIPI_DSI_DCS_SHORT_WRITE       0x05u
 #define SHENG_MIPI_DSI_DCS_SHORT_WRITE_PARAM 0x15u
+#define SHENG_MIPI_DSI_DCS_LONG_WRITE        0x39u
 #define SHENG_MIPI_DCS_ENTER_SLEEP_MODE      0x10u
 #define SHENG_MIPI_DCS_EXIT_SLEEP_MODE       0x11u
 #define SHENG_MIPI_DCS_SET_DISPLAY_OFF       0x28u
@@ -188,6 +196,25 @@ static inline uint32_t sheng_dsi_pack_dcs_short_u32(
     uint8_t b[4];
     sheng_dsi_pack_dcs_short(vc, cmd, has_param, param, last_pkt, b);
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+/* Pack one 2-byte DCS long write ({cmd, val}) in MSM DSI 6G CMD DMA format
+ * (dsi_host.c:1354-1371): 4-byte header with LONG (0x40) + optional LAST (0x80),
+ * 2-byte payload, and 0xff padding to 8 bytes. */
+static inline void sheng_dsi_pack_dcs2_long(
+    uint8_t cmd,
+    uint8_t val,
+    int last_pkt,
+    uint8_t out[8])
+{
+    out[0] = 2u;
+    out[1] = 0u;
+    out[2] = SHENG_MIPI_DSI_DCS_LONG_WRITE;
+    out[3] = (uint8_t)(SHENG_MSM_DSI_DMA_FLAG_LONG | (last_pkt ? SHENG_MSM_DSI_DMA_FLAG_LAST : 0u));
+    out[4] = cmd;
+    out[5] = val;
+    out[6] = 0xffu;
+    out[7] = 0xffu;
 }
 
 // ---- SM8550 DISP_CC (dispcc-sm8550.c @ 42f3b40c) ----
@@ -539,6 +566,8 @@ void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
 void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
 uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
+bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes);
+void sheng_dpu9_post_wake_resync(void);
 
 #ifdef __cplusplus
 }

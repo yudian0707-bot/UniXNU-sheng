@@ -116,9 +116,9 @@ int main() {
     assert((mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppQseed4OpMode] & 1u) == 1u);
 
     // 4. Fence query delegates to GopFramebuffer OPT-E1 (native_adreno_surface_fence),
-    //    refresh rate, VFP-scheduled DCS, and blank/stop.
+    //    setRefreshRate fails closed without a live bootloader baseline, VFP-scheduled DCS, and blank/stop.
     assert(ops->querySurfaceFences == nullptr);
-    assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
+    assert(!ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 120u);
     assert(!ops->setRefreshRate(ops->context, 75u));
 
     const uint8_t dcs[2] = {0x51u, 0xffu};
@@ -474,6 +474,96 @@ int main() {
         mock.autoClearIntfFlush = false;
     }
 
-    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, owned UBWC companion lifecycle, multi-layer, fast-flip, NV12+QSEED4, VFP DCS, static-screen AVR)\n");
+    // 9. Seamless 144 / 120 / 90 / 60 Hz dynamic refresh-rate switching + HS DCS + AVR coordination.
+    {
+        struct DcsCapture {
+            uint32_t calls = 0;
+            uint8_t pkts[8][24]{};
+            uint32_t lens[8]{};
+        };
+        static DcsCapture gCap;
+        gCap = {};
+        gHostHsDmaFn = [](const uint8_t *pkt, uint32_t bytes) -> bool {
+            assert(bytes == 24u && gCap.calls < 8u);
+            memcpy(gCap.pkts[gCap.calls], pkt, bytes);
+            gCap.lens[gCap.calls] = bytes;
+            ++gCap.calls;
+            return true;
+        };
+
+        // Live 120 Hz NT36532E bootloader baseline registers.
+        mock.mdp[kShengIntf1Base + kIntfHsyncCtl] = 0x02f00002u;
+        mock.mdp[kShengIntf2Base + kIntfHsyncCtl] = 0x02f00002u;
+        mock.mdp[kShengIntf1Base + kIntfVsyncPeriodF0] = 1652896u;
+        mock.mdp[kShengIntf2Base + kIntfVsyncPeriodF0] = 1652896u;
+        mock.mdp[kShengIntf1Base + kIntfVsyncWidthF0] = 1504u;
+        mock.mdp[kShengIntf1Base + kIntfDispVStartF0] = 105280u;
+        mock.mdp[kShengIntf1Base + kIntfDispVEndF0] = 1633343u;
+        mock.mdp[kShengIntf1Base + kIntfDispHctl] = 0x022b0030u;
+        mock.mdp[kShengIntf1Base + kIntfDataHctl] = 0x022b0030u;
+        mock.mdp[kShengIntf1Base + kIntfConfig] = (1u << 31);
+        mock.mdp[kShengIntf1Base + kIntfProgFetchStart] = 1652145u;
+        mock.mdp[kShengIntf1Base + kIntfLineCount] = 500u;
+        mock.mdp[kShengIntf1Base + kIntfFrameCount] = 100u;
+        mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] = 0u;
+        mock.dsi[0][kDsiActiveHRaw] = 0x022c0030u;
+        mock.dsi[0][kDsiActiveVRaw] = 0x087c008cu;
+        mock.dsi[0][kDsiTotalRaw] = 0x089502efu;
+        mock.dsi[0][kDsiActiveHsyncRaw] = 0x00020000u;
+        mock.dsi[0][kDsiVsyncVposRaw] = 0x00020000u;
+        mock.dsi[0][kDsiVidCfg0Raw] = 0x00100124u;
+        mock.dsi[1][kDsiVidCfg0Raw] = 0x00100124u;
+        mock.autoClearIntfFlush = true;
+        gMode.base = {};
+
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(native_dpu9_mode_diag[14] == 1u && gMode.base.bootFetchLines == 1u);
+
+        // Verify exact computed register words for all 4 rates.
+        ModeRegs r{};
+        assert(computeShengModeRegs(gMode.base, 144u, r) && r.intfHsync == 0x02730002u && r.intfVp == 1378146u && r.dsiTotal == 0x08950272u && r.b2 == 0x00u && r.b3 == 0x00u);
+        assert(computeShengModeRegs(gMode.base, 120u, r) && r.intfHsync == 0x02f00002u && r.intfVp == 1652896u && r.dsiTotal == 0x089502efu && r.b2 == 0x91u && r.b3 == 0x40u);
+        assert(computeShengModeRegs(gMode.base, 90u, r)  && r.intfHsync == 0x03eb0002u && r.intfVp == 2204594u && r.dsiTotal == 0x089503eau && r.b2 == 0x00u && r.b3 == 0x80u);
+        assert(computeShengModeRegs(gMode.base, 60u, r)  && r.intfHsync == 0x02f00002u && r.intfVp == 3305792u && r.dsiTotal == 0x112b02efu && r.b2 == 0x91u && r.b3 == 0x40u);
+
+        // Enable AVR auto mode at 120 Hz.
+        assert(native_dpu9_avr_set_mode(1) == 0 && native_dpu9_avr_diag[1] == 1);
+
+        // 120 -> 144: quiesces AVR, sends post-kickoff only (b2=0x00, b3=0x00), clears Timing DB.
+        assert(native_dpu9_set_refresh_hz(144u) == 0 && native_dpu9_get_refresh_hz() == 144u);
+        assert(gCap.calls == 1u && gCap.pkts[0][4] == 0xffu && gCap.pkts[0][12] == 0xb2u && gCap.pkts[0][13] == 0x00u && gCap.pkts[0][20] == 0xb3u && gCap.pkts[0][21] == 0x00u);
+        assert(mock.dsi[0][kDsiTimingDbRaw] == 0u && mock.dsi[0][kDsiTimingFlushRaw] == 0u);
+        assert(mock.mdp[kShengIntf1Base + kIntfHsyncCtl] == 0x02730002u && native_dpu9_avr_diag[4] == 1);
+
+        // 144 -> 90: post-kickoff b2=0x00, b3=0x80.
+        assert(native_dpu9_set_refresh_hz(90u) == 0 && gCap.calls == 2u);
+        assert(gCap.pkts[1][13] == 0x00u && gCap.pkts[1][21] == 0x80u);
+        assert(mock.mdp[kShengIntf1Base + kIntfHsyncCtl] == 0x03eb0002u && native_dpu9_avr_diag[4] == 1);
+
+        // 90 -> 60: post-kickoff b2=0x91, b3=0x40.
+        assert(native_dpu9_set_refresh_hz(60u) == 0 && gCap.calls == 3u);
+        assert(gCap.pkts[2][13] == 0x91u && gCap.pkts[2][21] == 0x40u);
+        assert(mock.dsi[0][kDsiTotalRaw] == 0x112b02efu && native_dpu9_avr_diag[4] == 1);
+
+        // 60 -> 144: MUST send pre-kickoff {0xff,0x10}, {0xfb,0x01}, {0xb2,0x80} AND post-kickoff {0xff,0x10}, {0xb2,0x00}, {0xb3,0x00}!
+        assert(native_dpu9_set_refresh_hz(144u) == 0 && gCap.calls == 5u);
+        assert(gCap.pkts[3][4] == 0xffu && gCap.pkts[3][12] == 0xfbu && gCap.pkts[3][13] == 0x01u && gCap.pkts[3][20] == 0xb2u && gCap.pkts[3][21] == 0x80u);
+        assert(gCap.pkts[4][12] == 0xb2u && gCap.pkts[4][13] == 0x00u && gCap.pkts[4][20] == 0xb3u && gCap.pkts[4][21] == 0x00u);
+
+        // 144 -> 120: post-kickoff b2=0x91, b3=0x40 AND AVR unblocked.
+        assert(native_dpu9_set_refresh_hz(120u) == 0 && gCap.calls == 6u);
+        assert(gCap.pkts[5][13] == 0x91u && gCap.pkts[5][21] == 0x40u && native_dpu9_avr_diag[4] == 0);
+
+        // Fail-closed rollback when CTL_FLUSH bit 31 does not clear.
+        mock.autoClearIntfFlush = false;
+        assert(native_dpu9_set_refresh_hz(90u) == -4);
+        assert(native_dpu9_get_refresh_hz() == 120u && mock.mdp[kShengIntf1Base + kIntfHsyncCtl] == 0x02f00002u);
+        assert(mock.dsi[0][kDsiTimingDbRaw] == 0u && mock.dsi[0][kDsiTimingFlushRaw] == 0u && native_dpu9_avr_diag[4] == 0);
+
+        gHostHsDmaFn = nullptr;
+        ops->stop(ops->context);
+    }
+
+    std::printf("PASS: ShengDpu9Backend host test (2-LM 3048x2032, mainline UBWC 4.0/4.3 HBB/ctrl2/pred/WZYX/PE, registry hooks, owned UBWC companion lifecycle, multi-layer, fast-flip, NV12+QSEED4, VFP DCS, static-screen AVR, seamless 144/120/90/60Hz)\n");
     return 0;
 }

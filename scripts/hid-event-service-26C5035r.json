@@ -1315,6 +1315,8 @@
   "__ZN17IOHIDEventService10gMetaClassE": "0xfffffe000cc24c28",
   "__ZTV17IOHIDEventService": "0xfffffe00085f52b0",
   "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj": "0xfffffe000ab64f28",
+  "__ZN10IOHIDEvent23ambientLightSensorEventEyjhdddj": "0xfffffe000ab65030",
+  "__ZN10IOHIDEvent14setDoubleValueEjdj": "0xfffffe000ab6dee4",
   "__ZN17IOHIDEventService4freeEv": "0xfffffe000ab570f0",
   "__ZN17IOHIDEventService4initEP12OSDictionary": "0xfffffe000ab543ec",
   "__ZN17IOHIDEventService13setPropertiesEP8OSObject": "0xfffffe000ab56cbc",

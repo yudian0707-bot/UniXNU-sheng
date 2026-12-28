@@ -43,6 +43,8 @@ extern void sheng_backlight_set_als(int32_t nits_16_16) __attribute__((weak_impo
 extern uint64_t sheng_als_now_ms(void) __attribute__((weak_import));
 extern int sheng_als_hid_active(void) __attribute__((weak_import));
 extern void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import));
+extern void sheng_als_hid_report_sample(uint32_t mlux, uint32_t ir_bits, uint32_t r_bits,
+                                        uint32_t g_bits, uint32_t b_bits, int has_color) __attribute__((weak_import));
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
@@ -319,7 +321,18 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_stats[6]++;
         native_als_stats[8] = (int32_t)mlux;
 
-        if (&sheng_als_hid_report_lux) sheng_als_hid_report_lux(mlux);
+        if (&sheng_als_hid_report_sample) {
+            const int has_color = ev.data_count >= 6u ? 1 : 0;
+            sheng_als_hid_report_sample(
+                mlux,
+                has_color ? ev.data_bits[2] : 0u,
+                has_color ? ev.data_bits[3] : 0u,
+                has_color ? ev.data_bits[4] : 0u,
+                has_color ? ev.data_bits[5] : 0u,
+                has_color);
+        } else if (&sheng_als_hid_report_lux) {
+            sheng_als_hid_report_lux(mlux);
+        }
 
         int32_t target_16_16 = 0;
         const int update = sheng_als_ctrl_sample(&gAls.ctrl, mlux, now_ms(), &target_16_16);

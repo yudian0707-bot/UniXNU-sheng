@@ -42,6 +42,7 @@ extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 extern "C" {
 bool sheng_display_standby_mmio_ready(void);
 bool sheng_dpu_vblank_avr_kick(void);
+bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes);
 }
 #endif
 
@@ -138,8 +139,17 @@ constexpr uint32_t kCtlFlushDspp        = 1u << 29;
 // dpu_hw_intf.c, dpu_9_0_sm8550.h, dpu_hw_ctl.c, dsi.xml and NT36532E 120/60 Hz AVR mode).
 constexpr uint32_t kShengIntf1Base      = 0x35000u;
 constexpr uint32_t kShengIntf2Base      = 0x36000u;
+constexpr uint32_t kIntfConfig          = 0x004u;
+constexpr uint32_t kIntfHsyncCtl        = 0x008u;
 constexpr uint32_t kIntfVsyncPeriodF0   = 0x00cu;
+constexpr uint32_t kIntfVsyncWidthF0    = 0x014u;
+constexpr uint32_t kIntfDispVStartF0    = 0x01cu;
+constexpr uint32_t kIntfDispVEndF0      = 0x024u;
+constexpr uint32_t kIntfDispHctl        = 0x03cu;
+constexpr uint32_t kIntfDataHctl        = 0x064u;
+constexpr uint32_t kIntfFrameCount      = 0x0acu;
 constexpr uint32_t kIntfLineCount       = 0x0b0u;
+constexpr uint32_t kIntfProgFetchStart  = 0x170u;
 constexpr uint32_t kIntfAvrControl      = 0x270u;
 constexpr uint32_t kIntfAvrMode         = 0x274u;
 constexpr uint32_t kIntfAvrVtotal       = 0x27cu;
@@ -147,10 +157,24 @@ constexpr uint32_t kCtlIntfFlush        = 0x110u;
 constexpr uint32_t kCtlIntfFlushDsi     = (1u << 1) | (1u << 2);
 constexpr uint32_t kCtlFlushIntf        = 1u << 31;
 constexpr uint32_t kDsiVidCfg0Raw       = 0x010u; // dsi.xml 0x00c + 4 (DSI 6G v2.7 shift)
+constexpr uint32_t kDsiActiveHRaw       = 0x024u; // dsi.xml 0x020 + 4
+constexpr uint32_t kDsiActiveVRaw       = 0x028u; // dsi.xml 0x024 + 4
+constexpr uint32_t kDsiTotalRaw         = 0x02cu; // dsi.xml 0x028 + 4
+constexpr uint32_t kDsiActiveHsyncRaw   = 0x030u; // dsi.xml 0x02c + 4
+constexpr uint32_t kDsiVsyncVposRaw     = 0x038u; // dsi.xml 0x034 + 4
+constexpr uint32_t kDsiTimingFlushRaw   = 0x1e4u; // dsi.xml 0x1e0 + 4
+constexpr uint32_t kDsiTimingDbRaw      = 0x1e8u; // dsi.xml 0x1e4 + 4
 constexpr uint32_t kDsiVidCfg0Avr       = 1u << 29;
 constexpr uint32_t kAvrIdleMs           = 150u;
 constexpr uint32_t kAvrMinVp            = 1000000u;
 constexpr uint32_t kAvrMaxVp            = 4000000u;
+
+// NT36532E 120 Hz bootloader baseline reference constants (per bonded link).
+constexpr int32_t  kNt36532eBaseHfpLink = 196;
+constexpr int32_t  kNt36532eBaseVfp     = 26;
+constexpr uint8_t  kMipiDsiLongWrite    = 0x39u;
+constexpr uint8_t  kMsmDsiFlagLong      = 0x40u;
+constexpr uint8_t  kMsmDsiFlagLast      = 0x80u;
 
 // MMIO abstraction (real IODeviceMemory in kernel, mock register bank in host tests).
 struct MmioOps {
@@ -304,10 +328,13 @@ Dpu9State gDpu9;
 #ifndef SHENG_DPU9_HOST_TEST
 void dpu9InitPccLock();
 void avrInit();
+void modeInitLock();
 #endif
 void dpu9ReplayPcc(Dpu9State &st);
 void avrOnPresent(Dpu9State &st, uint64_t nowAbs);
 void avrUnblock();
+void modeCaptureBaselineLocked(Dpu9State &st);
+int  dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz);
 extern "C" void sheng_dpu9_avr_quiesce(void);
 
 static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
@@ -632,6 +659,7 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     st->blanked = false;
     st->hasLayout = false;
     st->pendingFlushMask = 0u;
+    modeCaptureBaselineLocked(*st);
     syncUbwcDiag();
     dpu9ReplayPcc(*st);
     avrUnblock();
@@ -796,8 +824,7 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     if (hz != 60u && hz != 90u && hz != 120u && hz != 144u) return false;
-    st->refreshHz = hz;
-    return true;
+    return dpu9SwitchRefreshLocked(*st, hz) == 0;
 }
 
 static uint32_t dpu9GetRefreshRate(void *ctx) {
@@ -1390,6 +1417,7 @@ void sheng_dpu9_backend_probe(void) {
     if (!gUbwcLock) gUbwcLock = IOLockAlloc();
     dpu9InitPccLock();
     avrInit();
+    modeInitLock();
     unsigned ubwcMode = 0u;
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
         __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
@@ -1848,7 +1876,7 @@ void avrOnPresent(Dpu9State &, uint64_t nowAbs) {
 void avrUnblock() {
     avrLock();
     gAvr.blocked = false;
-    if (__atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE) >= 1) {
+    if (gDpu9.refreshHz == 120u && __atomic_load_n(&gAvr.mode, __ATOMIC_ACQUIRE) >= 1) {
         const uint64_t now = avrNowAbs();
         __atomic_store_n(&gAvr.lastPresentAbs, now, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&gAvr.timerArmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -1927,19 +1955,476 @@ int native_dpu9_avr_set_mode(int32_t mode) {
     } else if (mode == 1) {
         avrCancelTimer();
         __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
-        if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
-        const uint64_t now = avrNowAbs();
-        __atomic_store_n(&gAvr.lastPresentAbs, now, __ATOMIC_RELEASE);
-        __atomic_store_n(&gAvr.timerArmed, 1u, __ATOMIC_RELEASE);
-        avrScheduleAt(now + gAvr.idleAbs);
+        if (gDpu9.refreshHz == 120u) {
+            if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
+            const uint64_t now = avrNowAbs();
+            __atomic_store_n(&gAvr.lastPresentAbs, now, __ATOMIC_RELEASE);
+            __atomic_store_n(&gAvr.timerArmed, 1u, __ATOMIC_RELEASE);
+            avrScheduleAt(now + gAvr.idleAbs);
+        }
     } else {
         avrCancelTimer();
         __atomic_store_n(&gAvr.timerArmed, 0u, __ATOMIC_RELEASE);
-        if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
-        if (gAvr.prepared) avrStretchLocked(gDpu9);
+        if (gDpu9.refreshHz == 120u) {
+            if (!gAvr.prepared) (void)prepareAvrLocked(gDpu9);
+            if (gAvr.prepared) avrStretchLocked(gDpu9);
+        }
     }
     avrSyncDiagLocked();
     avrUnlock();
     return 0;
+}
+}
+
+// ---- Seamless SM8550 DPU 9.0 + Dual-DSI 6G Timing DB + NT36532E HS DCS mode switcher ----
+namespace {
+struct ModeBaseline {
+    bool valid = false;
+    uint32_t bootHtotal = 0u;
+    uint32_t bootHpw = 0u;
+    uint32_t bootVtotal = 0u;
+    uint32_t bootVpw = 0u;
+    uint32_t bootVstartLines = 0u;
+    uint32_t bootVactiveLines = 0u;
+    uint32_t bootDispHctl = 0u;
+    uint32_t bootDataHctl = 0u;
+    bool     bootProgFetchEn = false;
+    uint32_t bootFetchLines = 0u;
+    uint32_t bootProgFetch = 0u;
+    uint32_t bootHsync = 0u;
+    uint32_t bootVp = 0u;
+    uint32_t bootDsiAh = 0u;
+    uint32_t bootDsiAv = 0u;
+    uint32_t bootDsiTotal = 0u;
+    uint32_t bootDsiHs = 0u;
+    uint32_t bootDsiVs = 0u;
+};
+
+struct ModeRegs {
+    uint32_t htotal = 0u;
+    uint32_t vtotal = 0u;
+    uint32_t intfHsync = 0u;
+    uint32_t intfVp = 0u;
+    uint32_t intfVw = 0u;
+    uint32_t intfVstart = 0u;
+    uint32_t intfVend = 0u;
+    uint32_t intfDispHctl = 0u;
+    uint32_t intfDataHctl = 0u;
+    uint32_t intfProgFetch = 0u;
+    uint32_t dsiAh = 0u;
+    uint32_t dsiAv = 0u;
+    uint32_t dsiTotal = 0u;
+    uint32_t dsiHs = 0u;
+    uint32_t dsiVs = 0u;
+    uint8_t  b2 = 0u;
+    uint8_t  b3 = 0u;
+};
+
+struct ModeState {
+    ModeBaseline base{};
+    uint32_t switches = 0u;
+    int32_t  lastErr = 0;
+    uint32_t lastMs = 0u;
+    uint32_t dcsOk = 0u;
+    uint32_t dcsFail = 0u;
+    uint32_t curHsync = 0u;
+    uint32_t curVp = 0u;
+#ifndef SHENG_DPU9_HOST_TEST
+    IOLock *lock = nullptr;
+#endif
+};
+
+ModeState gMode;
+} // namespace
+
+extern "C" {
+// [0] hz, [1] switches, [2] lastErr, [3] lastMs, [4] dcsOk, [5] dcsFail,
+// [6] bootHsync, [7] bootVp, [8] bootDispHctl, [9] bootDataHctl,
+// [10] bootProgFetch, [11] bootDsiTotal, [12] curHsync, [13] curVp,
+// [14] baseValid, [15] bootVtotal
+volatile uint32_t native_dpu9_mode_diag[16];
+}
+
+namespace {
+#ifndef SHENG_DPU9_HOST_TEST
+void modeInitLock() { if (!gMode.lock) gMode.lock = IOLockAlloc(); }
+void modeLock() { if (gMode.lock) IOLockLock(gMode.lock); }
+void modeUnlock() { if (gMode.lock) IOLockUnlock(gMode.lock); }
+void modeSleepMs(unsigned ms) { IOSleep(ms); }
+void modeDelayUs(unsigned us) { IODelay(us); }
+bool modeSendHsDma(const uint8_t *pkt, uint32_t bytes) { return sheng_display_send_hs_dma(pkt, bytes); }
+uint32_t modeElapsedMs(uint64_t startAbs) {
+    uint64_t ns = 0u;
+    const uint64_t now = mach_absolute_time();
+    if (now > startAbs) absolutetime_to_nanoseconds(now - startAbs, &ns);
+    return static_cast<uint32_t>(ns / 1000000ull);
+}
+#else
+void modeLock() {}
+void modeUnlock() {}
+void modeSleepMs(unsigned) {}
+using HostHsDmaFn = bool (*)(const uint8_t *pkt, uint32_t bytes);
+static HostHsDmaFn gHostHsDmaFn = nullptr;
+bool modeSendHsDma(const uint8_t *pkt, uint32_t bytes) { return !gHostHsDmaFn || gHostHsDmaFn(pkt, bytes); }
+uint32_t modeElapsedMs(uint64_t) { return 0u; }
+#endif
+
+void packDcs2LongLocal(uint8_t cmd, uint8_t val, bool lastPkt, uint8_t out[8]) {
+    out[0] = 2u;
+    out[1] = 0u;
+    out[2] = kMipiDsiLongWrite;
+    out[3] = static_cast<uint8_t>(kMsmDsiFlagLong | (lastPkt ? kMsmDsiFlagLast : 0u));
+    out[4] = cmd;
+    out[5] = val;
+    out[6] = 0xffu;
+    out[7] = 0xffu;
+}
+
+bool computeShengModeRegs(const ModeBaseline &base, uint32_t hz, ModeRegs &out) {
+    if (!base.valid || !base.bootHtotal || !base.bootVtotal) return false;
+    int32_t hfpL = 0;
+    int32_t vfp = 0;
+    uint8_t b2 = 0u, b3 = 0u;
+    switch (hz) {
+    case 144u: hfpL = 71;  vfp = 26;   b2 = 0x00u; b3 = 0x00u; break;
+    case 120u: hfpL = 196; vfp = 26;   b2 = 0x91u; b3 = 0x40u; break;
+    case 90u:  hfpL = 447; vfp = 26;   b2 = 0x00u; b3 = 0x80u; break;
+    case 60u:  hfpL = 196; vfp = 2224; b2 = 0x91u; b3 = 0x40u; break;
+    default: return false;
+    }
+    const int64_t newHtotSigned = int64_t(base.bootHtotal) + (int64_t(hfpL) - int64_t(kNt36532eBaseHfpLink));
+    const int64_t newVtotSigned = int64_t(base.bootVtotal) + (int64_t(vfp) - int64_t(kNt36532eBaseVfp));
+    if (newHtotSigned < 512 || newHtotSigned > 2048 || newVtotSigned < 2040 || newVtotSigned > 8192) return false;
+    const uint32_t newHtot = static_cast<uint32_t>(newHtotSigned);
+    const uint32_t newVtot = static_cast<uint32_t>(newVtotSigned);
+    if (base.bootProgFetchEn && base.bootFetchLines >= newVtot) return false;
+
+    out.htotal = newHtot;
+    out.vtotal = newVtot;
+    out.intfHsync = (newHtot << 16) | (base.bootHpw & 0xffffu);
+    out.intfVp = newVtot * newHtot;
+    out.intfVw = base.bootVpw * newHtot;
+    out.intfVstart = base.bootVstartLines * newHtot;
+    out.intfVend = (base.bootVstartLines + base.bootVactiveLines) * newHtot - 1u;
+    out.intfDispHctl = base.bootDispHctl;
+    out.intfDataHctl = base.bootDataHctl;
+    out.intfProgFetch = base.bootProgFetchEn ? ((newVtot - base.bootFetchLines) * newHtot + 1u) : 0u;
+    out.dsiAh = base.bootDsiAh;
+    out.dsiAv = base.bootDsiAv;
+    out.dsiTotal = ((newVtot - 1u) << 16) | (newHtot - 1u);
+    out.dsiHs = base.bootDsiHs;
+    out.dsiVs = base.bootDsiVs;
+    out.b2 = b2;
+    out.b3 = b3;
+    return true;
+}
+
+void modeSyncDiagLocked(const Dpu9State &st) {
+    native_dpu9_mode_diag[0] = st.refreshHz;
+    native_dpu9_mode_diag[1] = gMode.switches;
+    native_dpu9_mode_diag[2] = static_cast<uint32_t>(gMode.lastErr);
+    native_dpu9_mode_diag[3] = gMode.lastMs;
+    native_dpu9_mode_diag[4] = gMode.dcsOk;
+    native_dpu9_mode_diag[5] = gMode.dcsFail;
+    native_dpu9_mode_diag[6] = gMode.base.bootHsync;
+    native_dpu9_mode_diag[7] = gMode.base.bootVp;
+    native_dpu9_mode_diag[8] = gMode.base.bootDispHctl;
+    native_dpu9_mode_diag[9] = gMode.base.bootDataHctl;
+    native_dpu9_mode_diag[10] = gMode.base.bootProgFetch;
+    native_dpu9_mode_diag[11] = gMode.base.bootDsiTotal;
+    native_dpu9_mode_diag[12] = gMode.curHsync;
+    native_dpu9_mode_diag[13] = gMode.curVp;
+    native_dpu9_mode_diag[14] = gMode.base.valid ? 1u : 0u;
+    native_dpu9_mode_diag[15] = gMode.base.bootVtotal;
+}
+
+void modeCaptureBaselineLocked(Dpu9State &st) {
+    if (!st.io.rdMdp || !st.io.rdDsi || !avrMmioReady()) return;
+    if (gMode.base.valid) {
+        modeSyncDiagLocked(st);
+        return;
+    }
+    const uint32_t hs1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfHsyncCtl);
+    const uint32_t hs2 = st.io.rdMdp(st.io.cookie, kShengIntf2Base + kIntfHsyncCtl);
+    const uint32_t vp1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfVsyncPeriodF0);
+    const uint32_t vp2 = st.io.rdMdp(st.io.cookie, kShengIntf2Base + kIntfVsyncPeriodF0);
+    const uint32_t htot = hs1 >> 16;
+    const uint32_t hpw = hs1 & 0xffffu;
+    if (hs1 == 0u || hs1 != hs2 || vp1 == 0u || vp1 != vp2 || htot < 512u || htot > 1200u || (vp1 % htot) != 0u) {
+        modeSyncDiagLocked(st);
+        return;
+    }
+    const uint32_t vtot = vp1 / htot;
+    if (vtot < 2040u || vtot > 2400u) {
+        modeSyncDiagLocked(st);
+        return;
+    }
+    const uint32_t vw1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfVsyncWidthF0);
+    const uint32_t vs1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfDispVStartF0);
+    const uint32_t ve1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfDispVEndF0);
+    const uint32_t vstartLines = vs1 / htot;
+    const uint32_t vendPlus1Lines = (ve1 + 1u) / htot;
+    if (vendPlus1Lines <= vstartLines || vstartLines == 0u || vendPlus1Lines > vtot) {
+        modeSyncDiagLocked(st);
+        return;
+    }
+    const uint32_t vactiveLines = vendPlus1Lines - vstartLines;
+    if (vactiveLines < 100u) {
+        modeSyncDiagLocked(st);
+        return;
+    }
+    const uint32_t cfg1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfConfig);
+    const uint32_t pf1 = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfProgFetchStart);
+    bool pfEn = (cfg1 & (1u << 31)) != 0u;
+    uint32_t fetchLines = 0u;
+    if (pfEn && pf1 > 1u) {
+        const uint32_t startLine = (pf1 - 1u) / htot;
+        if (startLine > 0u && startLine < vtot) {
+            fetchLines = vtot - startLine;
+        } else {
+            pfEn = false;
+        }
+    } else {
+        pfEn = false;
+    }
+
+    ModeBaseline b{};
+    b.valid = true;
+    b.bootHtotal = htot;
+    b.bootHpw = hpw;
+    b.bootVtotal = vtot;
+    b.bootVpw = vw1 / htot;
+    b.bootVstartLines = vstartLines;
+    b.bootVactiveLines = vactiveLines;
+    b.bootDispHctl = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfDispHctl);
+    b.bootDataHctl = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfDataHctl);
+    b.bootProgFetchEn = pfEn;
+    b.bootFetchLines = fetchLines;
+    b.bootProgFetch = pf1;
+    b.bootHsync = hs1;
+    b.bootVp = vp1;
+    b.bootDsiAh = st.io.rdDsi(st.io.cookie, 0u, kDsiActiveHRaw);
+    b.bootDsiAv = st.io.rdDsi(st.io.cookie, 0u, kDsiActiveVRaw);
+    b.bootDsiTotal = st.io.rdDsi(st.io.cookie, 0u, kDsiTotalRaw);
+    b.bootDsiHs = st.io.rdDsi(st.io.cookie, 0u, kDsiActiveHsyncRaw);
+    b.bootDsiVs = st.io.rdDsi(st.io.cookie, 0u, kDsiVsyncVposRaw);
+    gMode.base = b;
+    gMode.curHsync = hs1;
+    gMode.curVp = vp1;
+    modeSyncDiagLocked(st);
+}
+
+void writeDsiTiming(Dpu9State &st, const ModeRegs &r) {
+    for (unsigned d = 0u; d < 2u; ++d) {
+        st.io.wrDsi(st.io.cookie, d, kDsiTimingDbRaw, 1u);
+    }
+    st.io.barrier(st.io.cookie);
+    for (unsigned d = 0u; d < 2u; ++d) {
+        st.io.wrDsi(st.io.cookie, d, kDsiActiveHRaw, r.dsiAh);
+        st.io.wrDsi(st.io.cookie, d, kDsiActiveVRaw, r.dsiAv);
+        st.io.wrDsi(st.io.cookie, d, kDsiTotalRaw, r.dsiTotal);
+        st.io.wrDsi(st.io.cookie, d, kDsiActiveHsyncRaw, r.dsiHs);
+        st.io.wrDsi(st.io.cookie, d, kDsiVsyncVposRaw, r.dsiVs);
+        st.io.wrDsi(st.io.cookie, d, kDsiTimingFlushRaw, 1u);
+    }
+    st.io.barrier(st.io.cookie);
+}
+
+void clearDsiTimingDb(Dpu9State &st) {
+    for (unsigned d = 0u; d < 2u; ++d) {
+        st.io.wrDsi(st.io.cookie, d, kDsiTimingFlushRaw, 0u);
+        st.io.wrDsi(st.io.cookie, d, kDsiTimingDbRaw, 0u);
+    }
+    st.io.barrier(st.io.cookie);
+}
+
+void writeIntfTiming(Dpu9State &st, const ModeRegs &r, bool progFetchEn) {
+    const uint32_t bases[2] = {kShengIntf1Base, kShengIntf2Base};
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const uint32_t b = bases[i];
+        st.io.wrMdp(st.io.cookie, b + kIntfHsyncCtl, r.intfHsync);
+        st.io.wrMdp(st.io.cookie, b + kIntfVsyncPeriodF0, r.intfVp);
+        st.io.wrMdp(st.io.cookie, b + kIntfVsyncWidthF0, r.intfVw);
+        st.io.wrMdp(st.io.cookie, b + kIntfDispVStartF0, r.intfVstart);
+        st.io.wrMdp(st.io.cookie, b + kIntfDispVEndF0, r.intfVend);
+        st.io.wrMdp(st.io.cookie, b + kIntfDispHctl, r.intfDispHctl);
+        st.io.wrMdp(st.io.cookie, b + kIntfDataHctl, r.intfDataHctl);
+        if (progFetchEn) {
+            st.io.wrMdp(st.io.cookie, b + kIntfProgFetchStart, r.intfProgFetch);
+        }
+    }
+    st.io.barrier(st.io.cookie);
+}
+
+bool waitActiveScanoutWindow(Dpu9State &st, const ModeBaseline &base) {
+    const uint32_t lo = base.bootVstartLines;
+    const uint32_t hi = base.bootVstartLines + (base.bootVactiveLines * 3u) / 4u;
+#ifndef SHENG_DPU9_HOST_TEST
+    for (unsigned i = 0u; i < 60u; ++i) {
+        const uint32_t ln = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfLineCount);
+        if (ln > lo && ln < hi) return true;
+        modeDelayUs(500u);
+    }
+    return false;
+#else
+    const uint32_t ln = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfLineCount);
+    return (ln == 0u) || (ln > lo && ln < hi);
+#endif
+}
+
+bool waitNextFrame(Dpu9State &st, uint32_t fcBefore) {
+#ifndef SHENG_DPU9_HOST_TEST
+    for (unsigned i = 0u; i < 30u; ++i) {
+        if (st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfFrameCount) != fcBefore) return true;
+        modeSleepMs(1u);
+    }
+    return false;
+#else
+    (void)st;
+    (void)fcBefore;
+    return true;
+#endif
+}
+
+bool waitCtlFlushClear(Dpu9State &st, uint32_t mask) {
+    const uint32_t ctl0 = sm8550_dpu9::ctlBase(0u);
+#ifndef SHENG_DPU9_HOST_TEST
+    for (unsigned ms = 0u; ms < 40u; ++ms) {
+        if ((st.io.rdMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush) & mask) == 0u) return true;
+        modeSleepMs(1u);
+    }
+    return false;
+#else
+    return (st.io.rdMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush) & mask) == 0u;
+#endif
+}
+
+int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
+    if (newHz != 60u && newHz != 90u && newHz != 120u && newHz != 144u) return -2;
+    if (!st.started || st.blanked || !avrMmioReady() || !st.io.rdMdp || !st.io.wrMdp || !st.io.rdDsi || !st.io.wrDsi) {
+        gMode.lastErr = -1;
+        modeSyncDiagLocked(st);
+        return -1;
+    }
+    modeCaptureBaselineLocked(st);
+    if (!gMode.base.valid) {
+        gMode.lastErr = -1;
+        modeSyncDiagLocked(st);
+        return -1;
+    }
+    const uint32_t oldHz = st.refreshHz;
+    if (oldHz == newHz) {
+        gMode.lastErr = 0;
+        modeSyncDiagLocked(st);
+        return 0;
+    }
+
+    ModeRegs oldRegs{}, newRegs{};
+    if (!computeShengModeRegs(gMode.base, oldHz, oldRegs) || !computeShengModeRegs(gMode.base, newHz, newRegs)) {
+        gMode.lastErr = -2;
+        modeSyncDiagLocked(st);
+        return -2;
+    }
+
+    const uint64_t t0 = st.io.nowAbs ? st.io.nowAbs(st.io.cookie) : 0u;
+    // Always quiesce AVR before touching timing registers.
+    sheng_dpu9_avr_quiesce();
+
+    const uint32_t ctl0 = sm8550_dpu9::ctlBase(0u);
+    if (!waitCtlFlushClear(st, st.pendingFlushMask | kCtlFlushIntf)) {
+        gMode.lastErr = -3;
+        if (oldHz == 120u) avrUnblock();
+        modeSyncDiagLocked(st);
+        return -3;
+    }
+
+    // Stage DSI0+1 shadow timing registers (TIMING_DB=1 -> regs -> TIMING_FLUSH=1) and DPU INTF1+2.
+    writeDsiTiming(st, newRegs);
+    writeIntfTiming(st, newRegs, gMode.base.bootProgFetchEn);
+
+    (void)waitActiveScanoutWindow(st, gMode.base);
+
+    // NT36532E seamless pre-kickoff sequence (ianchb/sm8550-mainline 24889bca68):
+    // required only when leaving 60 Hz to a mode other than 120 Hz.
+    if (oldHz == 60u && newHz != 120u) {
+        uint8_t preBatch[24];
+        packDcs2LongLocal(0xffu, 0x10u, false, preBatch + 0);
+        packDcs2LongLocal(0xfbu, 0x01u, false, preBatch + 8);
+        packDcs2LongLocal(0xb2u, 0x80u, true,  preBatch + 16);
+        const uint32_t fcBefore = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfFrameCount);
+        if (modeSendHsDma(preBatch, sizeof(preBatch))) {
+            ++gMode.dcsOk;
+        } else {
+            ++gMode.dcsFail;
+        }
+        (void)waitNextFrame(st, fcBefore);
+        (void)waitActiveScanoutWindow(st, gMode.base);
+    }
+
+    // Kickoff CTL_0 INTF flush for DSI1/DSI2 simultaneously.
+    st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
+    st.io.barrier(st.io.cookie);
+    st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
+    st.io.barrier(st.io.cookie);
+
+    if (!waitCtlFlushClear(st, kCtlFlushIntf)) {
+        // Fail-closed rollback: restore previous DSI & INTF timing words.
+        writeDsiTiming(st, oldRegs);
+        writeIntfTiming(st, oldRegs, gMode.base.bootProgFetchEn);
+        clearDsiTimingDb(st);
+        gMode.lastErr = -4;
+        if (oldHz == 120u) avrUnblock();
+        modeSyncDiagLocked(st);
+        return -4;
+    }
+
+    // NT36532E seamless post-kickoff frame-rate control batch.
+    uint8_t postBatch[24];
+    packDcs2LongLocal(0xffu, 0x10u, false, postBatch + 0);
+    packDcs2LongLocal(0xb2u, newRegs.b2, false, postBatch + 8);
+    packDcs2LongLocal(0xb3u, newRegs.b3, true,  postBatch + 16);
+    if (modeSendHsDma(postBatch, sizeof(postBatch))) {
+        ++gMode.dcsOk;
+    } else {
+        ++gMode.dcsFail;
+    }
+
+    modeSleepMs(2u);
+    clearDsiTimingDb(st);
+
+    st.refreshHz = newHz;
+    ++gMode.switches;
+    gMode.lastErr = 0;
+    gMode.lastMs = modeElapsedMs(t0);
+    gMode.curHsync = newRegs.intfHsync;
+    gMode.curVp = newRegs.intfVp;
+    if (newHz == 120u) {
+        avrUnblock();
+    }
+    modeSyncDiagLocked(st);
+    return 0;
+}
+} // namespace
+
+extern "C" {
+int native_dpu9_set_refresh_hz(uint32_t hz) {
+    modeLock();
+    const int rc = dpu9SwitchRefreshLocked(gDpu9, hz);
+    modeUnlock();
+    return rc;
+}
+
+uint32_t native_dpu9_get_refresh_hz(void) {
+    return gDpu9.refreshHz;
+}
+
+void sheng_dpu9_post_wake_resync(void) {
+    modeLock();
+    if (gDpu9.started && !gDpu9.blanked && gMode.base.valid && gDpu9.refreshHz != 120u) {
+        const uint32_t target = gDpu9.refreshHz;
+        gDpu9.refreshHz = 120u; // cold panel init resets NT36532E to 120 Hz default
+        (void)dpu9SwitchRefreshLocked(gDpu9, target);
+    }
+    modeUnlock();
 }
 }

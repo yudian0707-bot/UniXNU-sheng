@@ -30,10 +30,11 @@ int sheng_panel_power_needs_init(void);
 int sheng_panel_power_off(void);
 int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
 extern volatile uint32_t sheng_system_sleeping;                    // ShengSleep.cpp (same board archive)
-// ShengDpu9Backend.cpp (same board archive): static-screen AVR VSync-edge unstretch & standby quiesce.
+// ShengDpu9Backend.cpp (same board archive): static-screen AVR VSync-edge unstretch, standby quiesce & mode resync.
 bool sheng_dpu9_avr_on_vsync(void);
 void sheng_dpu9_avr_quiesce(void);
 void sheng_dpu9_avr_unblock(void);
+void sheng_dpu9_post_wake_resync(void);
 // External DP display active flag consumed by ArmCpu, CpuFreqProbe, ThermalProbe, and GpuPowerProbe
 // for clamshell guards; updated by ShengExternalDisplay on plug/unplug (linked on both macOS and iPadOS).
 volatile uint32_t native_external_display_active = 0u;
@@ -748,6 +749,7 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
     // 6. Notify TouchProbe TDDI guard to confirm THP scanning is live.
     if (!panelInitFailed) {
         sheng_dpu9_avr_unblock();
+        sheng_dpu9_post_wake_resync();
         if (&sheng_touch_post_display_wake) {
             sheng_touch_post_display_wake();
         }
@@ -1187,6 +1189,92 @@ extern "C" uint32_t sheng_ext_vblank_count(void) {
 extern "C" uint32_t sheng_ext_underrun_count(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     return st ? __atomic_load_n(&st->extUnderrunCount, __ATOMIC_ACQUIRE) : 0u;
+}
+
+extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !packet || !bytes || (bytes & 3u) || bytes > 1024u) return false;
+    IOLockLock(st->lock);
+    if (!st->active || !st->dmaBuf || !st->dmaPa ||
+        st->state != SHENG_DISP_STATE_AWAKE || st->clocksGated || st->inSystemSleep ||
+        !st->dsi[0].va || !st->dsi[1].va) {
+        IOLockUnlock(st->lock);
+        return false;
+    }
+
+    uint32_t savedDma[2];
+    uint32_t savedCtrl[2];
+    memcpy(st->dmaBuf, packet, bytes);
+    for (uint32_t line = 0; line < bytes; line += 64u) {
+        cleanDmaLine(reinterpret_cast<const uint8_t *>(st->dmaBuf) + line);
+    }
+
+    for (unsigned i = 0; i < 2; ++i) {
+        const uintptr_t va = st->dsi[i].va;
+        savedDma[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
+        savedCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL));
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL),
+             (savedDma[i] & ~(SHENG_DSI_CMD_DMA_BROADCAST_EN | SHENG_DSI_CMD_DMA_LOW_POWER)) |
+             SHENG_DSI_CMD_DMA_FROM_FB);
+        const uint32_t wantCtrl = savedCtrl[i] | SHENG_DSI_CTRL_ENABLE |
+                                  SHENG_DSI_CTRL_VID_MODE_EN | SHENG_DSI_CTRL_CMD_MODE_EN;
+        if (savedCtrl[i] != wantCtrl) {
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), wantCtrl);
+        }
+        const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
+             sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE | SHENG_DSI_IRQ_VIDEO_DONE));
+    }
+
+    if (rd32(st->dsi[0].va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_VID_BUSY) {
+        for (unsigned wait = 0; wait < 400; ++wait) {
+            if (rd32(st->dsi[0].va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL)) & SHENG_DSI_IRQ_VIDEO_DONE) {
+                break;
+            }
+            IODelay(50);
+        }
+    }
+
+    const uint32_t pa32 = static_cast<uint32_t>(st->dmaPa);
+    for (int i = 1; i >= 0; --i) {
+        const uintptr_t va = st->dsi[i].va;
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE), pa32);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), bytes);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA), 1u);
+    }
+
+    bool done[2] = {false, false};
+    for (unsigned poll = 0; poll < 2000 && !(done[0] && done[1]); ++poll) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (done[i]) continue;
+            const uint32_t intr = rd32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+            if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+                wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
+                     sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
+                done[i] = true;
+            }
+        }
+        if (done[0] && done[1]) break;
+        if (poll < 40) IODelay(50);
+        else IOSleep(1);
+    }
+
+    for (unsigned i = 0; i < 2; ++i) {
+        const uintptr_t va = st->dsi[i].va;
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), savedDma[i]);
+        if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL)) != savedCtrl[i]) {
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), savedCtrl[i]);
+        }
+    }
+    if (!(done[0] && done[1])) {
+        ++st->audit.dcs_tx_fail;
+        IOLog("sheng disp: HS DCS batch (%u B) timeout dsi0=%u dsi1=%u\n",
+              bytes, done[0] ? 1u : 0u, done[1] ? 1u : 0u);
+    } else {
+        ++st->audit.dcs_tx_ok;
+    }
+    IOLockUnlock(st->lock);
+    return done[0] && done[1];
 }
 
 extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) {

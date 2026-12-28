@@ -105,21 +105,32 @@ PROTOTYPES = abi.get('prototypes', PROTOTYPES)
 if MACOS and BUILD == '26C5035r':
     # Wire Night Shift / True Tone (slot 309) and brightness correction (slot 314) via verified
     # 25IOMobileFramebufferLegacy aliases matching _ZN19IOMobileFramebuffer10set_matrixEjPA3_A3_Ky (0x8901)
-    # and _ZN19IOMobileFramebuffer23setBrightnessCorrectionEj (0x15d0) without mutating the JSON fixture.
+    # and _ZN19IOMobileFramebuffer23setBrightnessCorrectionEj (0x15d0), plus get_block (slot 333, div 0x09f0)
+    # and get_block_size (slot 339, div 0x007d) for multi-Hz refresh switching without mutating the JSON fixture.
     abi['methods']['set_matrix'] = 309
     abi['methods']['setBrightnessCorrection'] = 314
+    abi['methods']['getBlock'] = 333
+    abi['methods']['getBlockSize'] = 339
     PROTOTYPES['set_matrix'] = 'IOReturn set_matrix(unsigned int,const unsigned long long (*)[3][3])'
     PROTOTYPES['setBrightnessCorrection'] = 'IOReturn setBrightnessCorrection(unsigned int)'
+    PROTOTYPES['getBlock'] = 'IOReturn getBlock(task_t,unsigned int,unsigned int,const unsigned long long *,unsigned int,unsigned char *,unsigned long) const'
+    PROTOTYPES['getBlockSize'] = 'IOReturn getBlockSize(task_t,unsigned int,unsigned int *)'
     abi['names'].pop('opaque309', None)
     abi['names'].pop('opaque314', None)
+    abi['names'].pop('opaque333', None)
+    abi['names'].pop('opaque339', None)
     abi['names']['set_matrix'] = ['opaque309_106289', 'EjPA3_A3_Ky']
     abi['names']['setBrightnessCorrection'] = ['opaque314_192180', 'Ej']
+    abi['names']['getBlock'] = ['opaque333_216042', 'EP4taskjjPKyjPhm']
+    abi['names']['getBlockSize'] = ['opaque339_110765', 'EP4taskjPj']
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
 pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
 renames = []
 for base, (name, suffix) in abi['names'].items():
-    mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+    is_const = PROTOTYPES.get(base, '').rstrip().endswith('const')
+    prefix = '_ZNK25IOMobileFramebufferLegacy' if is_const else '_ZN25IOMobileFramebufferLegacy'
+    mangled = f'{prefix}{len(name)}{name}{suffix}'
     slot = abi['methods'].get(base) or int(base[len('opaque'):])
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
@@ -218,28 +229,215 @@ header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 if MACOS and BUILD == '26C5035r':
     # Patch a copy of NativeLegacyDisplay.cpp inside build/ (never mutating ../UniXNU) to forward
-    # slots 309/314 into ShengDpu9Backend's DSPP0+DSPP1 PCC v4.0 Night Shift hooks.
+    # slots 309/314 into ShengDpu9Backend's DSPP0+DSPP1 PCC v4.0 Night Shift/True Tone hooks,
+    # expose multi-Hz NT36532E TimingElements (120/144/90/60 Hz), and implement getBlock/getBlockSize
+    # (slots 333/339, block 65) + dynamic setDigitalOutMode.
     nld_orig = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
     cls_anchor = 'class NativeLegacyDisplay : public IOMobileFramebufferLegacy'
     mtx_anchor = '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}'
-    require(nld_orig.count(cls_anchor) == 1, 'Unique NativeLegacyDisplay class anchor')
-    require(nld_orig.count(mtx_anchor) == 1, 'Unique swapSetColorMatrix anchor')
+    get_refresh_anchor = (
+        '    bool getRefreshAttributes(uint64_t *words,bool fixed) override {\n'
+        '        if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;\n'
+        '        unsigned hz=native_legacy_refresh_hz();\n'
+        '        if(hz<=60 || hz>240)return true;\n'
+        '        unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+        '        const uint64_t interval=(1ull<<32)/hz;\n'
+        '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
+        '        words[0]=interval;words[1]=machTime;\n'
+        '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n'
+        '        native_legacy_vsync_observed(5,hz);\n'
+        '        return true;\n'
+        '    }'
+    )
+    pub_head_anchor = (
+        '        unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=120;\n'
+        '        uint8_t timingData[80]={};\n'
+        '        uint32_t hTotal=width+160,vTotal=height+23;\n'
+        '        auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};\n'
+        '        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);\n'
+        '        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);\n'
+        '        word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));\n'
+        '        OSObject *timing=native_legacy_ioav_timing(timingData,2,4);\n'
+        '        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);\n'
+        '        OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);\n'
+        '        OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);\n'
+        '        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);\n'
+        '        bool done=false;\n'
+        '        do {\n'
+        '            if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||\n'
+        '               !colors || !timings || !timingColors)break;\n'
+        '            auto ident=[](OSObject *element,uint64_t id){\n'
+        '                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;\n'
+        '                memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);\n'
+        '            };\n'
+        '            ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);\n'
+        '            if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;\n'
+        '            native_legacy_ioav_timing_colors(timing,timingColors);'
+    )
+    pub_done_anchor = (
+        '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
+        '                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&\n'
+        '                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&\n'
+        '                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);\n'
+        '        } while(false);\n'
+        '        OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);\n'
+        '        OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);\n'
+        '        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);'
+    )
+    dom_anchor = (
+        '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
+        '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
+        '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+        '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
+        '        return kIOReturnSuccess;\n'
+        '    }'
+    )
+    for label, anchor in (
+        ('class', cls_anchor),
+        ('swapSetColorMatrix', mtx_anchor),
+        ('getRefreshAttributes', get_refresh_anchor),
+        ('publishDisplayAttributes head', pub_head_anchor),
+        ('publishDisplayAttributes done', pub_done_anchor),
+        ('setDigitalOutMode', dom_anchor),
+    ):
+        require(nld_orig.count(anchor) == 1, f'Unique NativeLegacyDisplay {label} anchor (found {nld_orig.count(anchor)})')
     nld_patched = nld_orig.replace(
         cls_anchor,
         'extern "C" {\n'
         'int native_dpu9_set_matrix(uint32_t, const uint64_t *);\n'
         'int native_dpu9_set_brightness_correction(uint32_t);\n'
+        'int native_dpu9_set_refresh_hz(uint32_t);\n'
+        'uint32_t native_dpu9_get_refresh_hz(void);\n'
         '}\n' + cls_anchor,
         1,
     ).replace(
         mtx_anchor,
         mtx_anchor + '\n'
+        '    volatile uint32_t shengTimingID=uint32_t(kDisplayTimingID);\n'
+        '    volatile uint32_t shengRefreshHz=120u;\n'
+        '    uint32_t shengRateCount=4u;\n'
         '    IOReturn set_matrix(unsigned int location,const unsigned long long (*matrix)[3][3]) override {\n'
         '        const int rc=native_dpu9_set_matrix(location,matrix?reinterpret_cast<const uint64_t *>(&(*matrix)[0][0]):nullptr);\n'
         '        return rc==0?kIOReturnSuccess:kIOReturnBadArgument;\n'
         '    }\n'
         '    IOReturn setBrightnessCorrection(unsigned int gain) override {\n'
         '        return native_dpu9_set_brightness_correction(gain)==0?kIOReturnSuccess:kIOReturnBadArgument;\n'
+        '    }\n'
+        '    IOReturn getBlockSize(task_t,unsigned int block,unsigned int *bytes) override {\n'
+        '        if(block!=65u)return kIOReturnUnsupported;\n'
+        '        if(!bytes)return kIOReturnBadArgument;\n'
+        '        *bytes=44u;return kIOReturnSuccess;\n'
+        '    }\n'
+        '    IOReturn getBlock(task_t,unsigned int block,unsigned int offset,const unsigned long long *,unsigned int,unsigned char *output,unsigned long length) const override {\n'
+        '        if(block!=65u)return kIOReturnUnsupported;\n'
+        '        if(offset!=0u || !output || length!=44u)return kIOReturnBadArgument;\n'
+        '        const uint32_t mode[11]={0u,uint32_t(kDisplayColorID),__atomic_load_n(&shengTimingID,__ATOMIC_ACQUIRE)};\n'
+        '        memcpy(output,mode,sizeof(mode));\n'
+        '        return kIOReturnSuccess;\n'
+        '    }',
+        1,
+    ).replace(
+        get_refresh_anchor,
+        '    bool getRefreshAttributes(uint64_t *words,bool fixed) override {\n'
+        '        if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;\n'
+        '        unsigned hz=__atomic_load_n(&shengRefreshHz,__ATOMIC_ACQUIRE);\n'
+        '        if(!hz || hz>240u)hz=native_legacy_refresh_hz();\n'
+        '        if(hz<60u || hz>240u)return true;\n'
+        '        unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
+        '        const uint64_t interval=(1ull<<32)/hz;\n'
+        '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
+        '        words[0]=interval;words[1]=machTime;\n'
+        '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n'
+        '        native_legacy_vsync_observed(5,hz);\n'
+        '        return true;\n'
+        '    }',
+        1,
+    ).replace(
+        pub_head_anchor,
+        '        unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=120;\n'
+        '        unsigned dpuRates=1;PE_parse_boot_argn("dpu-rates",&dpuRates,sizeof(dpuRates));\n'
+        '        const unsigned rateCount=dpuRates?4u:1u;\n'
+        '        shengRateCount=rateCount;\n'
+        '        __atomic_store_n(&shengRefreshHz,hz,__ATOMIC_RELEASE);\n'
+        '        __atomic_store_n(&shengTimingID,uint32_t(kDisplayTimingID),__ATOMIC_RELEASE);\n'
+        '        struct ShengTimingSpec { uint32_t hz,hfp,vfp; };\n'
+        '        const ShengTimingSpec specs[4]={{hz,392u,26u},{144u,142u,26u},{90u,894u,26u},{60u,392u,2224u}};\n'
+        '        OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);\n'
+        '        OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);\n'
+        '        OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);\n'
+        '        OSArray *colors=OSArray::withCapacity(1),*timings=OSArray::withCapacity(rateCount),*prefTimings=OSArray::withCapacity(1),*timingColors=OSArray::withCapacity(1);\n'
+        '        bool done=false;\n'
+        '        do {\n'
+        '            if(!color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||\n'
+        '               !colors || !timings || !prefTimings || !timingColors)break;\n'
+        '            auto identScore=[](OSObject *element,uint64_t id,uint32_t score){\n'
+        '                auto base=reinterpret_cast<uint8_t *>(element);\n'
+        '                memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);\n'
+        '            };\n'
+        '            identScore(color,kDisplayColorID,uint32_t(kDisplayColorID));\n'
+        '            if(!colors->setObject(color) || !timingColors->setObject(color))break;\n'
+        '            bool timingsOk=true;\n'
+        '            for(unsigned ti=0;ti<rateCount;++ti) {\n'
+        '                uint8_t timingData[80]={};\n'
+        '                const uint32_t hTotal=width+specs[ti].hfp+4u+92u,vTotal=height+specs[ti].vfp+2u+138u;\n'
+        '                auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};\n'
+        '                word(4,hTotal);word(8,width);word(12,4u);word(16,92u);word(20,specs[ti].hfp);word(28,1u);\n'
+        '                word(36,vTotal);word(40,height);word(44,2u);word(48,138u);word(52,specs[ti].vfp);word(56,specs[ti].hz<<16);\n'
+        '                word(68,(uint32_t)((uint64_t)hTotal*vTotal*specs[ti].hz));\n'
+        '                OSObject *tObj=native_legacy_ioav_timing(timingData,2,4);\n'
+        '                if(!tObj){timingsOk=false;break;}\n'
+        '                identScore(tObj,kDisplayTimingID+ti,1000u+rateCount-ti);\n'
+        '                native_legacy_ioav_timing_colors(tObj,timingColors);\n'
+        '                timingsOk=timings->setObject(tObj);\n'
+        '                if(timingsOk && ti==0u)timingsOk=prefTimings->setObject(tObj);\n'
+        '                tObj->release();\n'
+        '                if(!timingsOk)break;\n'
+        '            }\n'
+        '            if(!timingsOk)break;',
+        1,
+    ).replace(
+        pub_done_anchor,
+        '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
+        '                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",prefTimings) &&\n'
+        '                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&\n'
+        '                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);\n'
+        '        } while(false);\n'
+        '        OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);\n'
+        '        OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);\n'
+        '        OSSafeReleaseNULL(colors);OSSafeReleaseNULL(timings);OSSafeReleaseNULL(prefTimings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);',
+        1,
+    ).replace(
+        dom_anchor,
+        '    static IOReturn shengUpdateVsyncAction(OSObject *owner,void *hzArg,void *,void *,void *) {\n'
+        '        auto *self=static_cast<NativeLegacyDisplay *>(owner);\n'
+        '        const uint32_t targetHz=static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hzArg));\n'
+        '        self->vsyncHz=targetHz;\n'
+        '        nanoseconds_to_absolutetime(1000000000ull/targetHz,&self->vsyncInterval);\n'
+        '        nanoseconds_to_absolutetime(500000ull,&self->vsyncPllMaxSlew);\n'
+        '        if(self->vsyncInterval && self->vsyncPllMaxSlew>self->vsyncInterval/4)self->vsyncPllMaxSlew=self->vsyncInterval/4;\n'
+        '        self->vsyncPllAnchor=0;self->latchCoarseWake=false;self->periodEst.reset();self->measuredPeriod=0;self->lastConfirmedLatchAbs=0;\n'
+        '        return kIOReturnSuccess;\n'
+        '    }\n'
+        '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
+        '        if(colorID!=kDisplayColorID || timingID<kDisplayTimingID || timingID>=kDisplayTimingID+shengRateCount)return kIOReturnBadArgument;\n'
+        '        const uint32_t kShengRates[4]={120u,144u,90u,60u};\n'
+        '        const uint32_t targetHz=kShengRates[timingID-kDisplayTimingID];\n'
+        '        const uint32_t curID=__atomic_load_n(&shengTimingID,__ATOMIC_ACQUIRE);\n'
+        '        if(timingID!=curID) {\n'
+        '            const int rc=native_dpu9_set_refresh_hz(targetHz);\n'
+        '            if(rc!=0) {\n'
+        '                IOLog("NativeLegacyDisplay: refresh switch to %u Hz failed (%d)\\n",targetHz,rc);\n'
+        '                return kIOReturnError;\n'
+        '            }\n'
+        '            __atomic_store_n(&shengRefreshHz,targetHz,__ATOMIC_RELEASE);\n'
+        '            __atomic_store_n(&shengTimingID,timingID,__ATOMIC_RELEASE);\n'
+        '            if(IOWorkLoop *loop=getWorkLoop())loop->runAction(&NativeLegacyDisplay::shengUpdateVsyncAction,this,reinterpret_cast<void *>(uintptr_t(targetHz)));\n'
+        '            else (void)shengUpdateVsyncAction(this,reinterpret_cast<void *>(uintptr_t(targetHz)),nullptr,nullptr,nullptr);\n'
+        '            native_legacy_set_refresh_properties(this);\n'
+        '        }\n'
+        '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
+        '        setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);\n'
+        '        return kIOReturnSuccess;\n'
         '    }',
         1,
     )
@@ -665,7 +863,7 @@ if HAS_ALS_HID:
         elif value in ('-o', '-MF'):
             als_hid_command += [value, str(ALS_HID_DIR / ('ShengAlsHidService.o' if value == '-o' else 'ShengAlsHidService.d'))]
             i += 1
-        elif value != '-DNATIVE_HID_SOURCE_API=1':
+        elif value not in ('-DNATIVE_HID_SOURCE_API=1', '-mgeneral-regs-only'):
             als_hid_command.append(value)
         i += 1
     als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
@@ -1299,7 +1497,7 @@ if MACOS:
                 KITS / 'ShengExternalDisplay.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
     if HAS_ALS_HID:
-        sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
+        sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsColorCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]
 sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]

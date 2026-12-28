@@ -7,6 +7,7 @@
 #include "QcomQrtr.h"
 #include "QcomQshAls.h"
 #include "ShengAlsHidCore.h"
+#include "ShengAlsColorCore.h"
 
 static unsigned gChecks;
 #define CHECK(v) do { \
@@ -37,6 +38,9 @@ static int32_t gLastBlNits;
 static int gHidActive;
 static unsigned gHidReports;
 static uint32_t gLastHidMlux;
+static unsigned gHidSampleReports;
+static int gLastHidHasColor;
+static uint32_t gLastHidIr, gLastHidR, gLastHidG, gLastHidB;
 
 int sheng_als_hid_active(void) { return gHidActive; }
 
@@ -44,6 +48,19 @@ void sheng_als_hid_report_lux(uint32_t mlux)
 {
     gHidReports++;
     gLastHidMlux = mlux;
+}
+
+void sheng_als_hid_report_sample(uint32_t mlux, uint32_t ir_bits, uint32_t r_bits,
+                                 uint32_t g_bits, uint32_t b_bits, int has_color)
+{
+    gHidReports++;
+    gHidSampleReports++;
+    gLastHidMlux = mlux;
+    gLastHidHasColor = has_color;
+    gLastHidIr = ir_bits;
+    gLastHidR = r_bits;
+    gLastHidG = g_bits;
+    gLastHidB = b_bits;
 }
 
 int PE_parse_boot_argn(const char *name, void *ptr, int max_arg)
@@ -407,7 +424,7 @@ static void test_lifecycle(void)
      * ShengAls forwards hardware millilux to the IOHIDEventService and never competes with
      * CoreBrightness by writing AppleARMBacklight directly. */
     gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0;
-    gHidActive = 1; gHidReports = 0; gLastHidMlux = 0; gNowMs = 1000u;
+    gHidActive = 1; gHidReports = 0; gHidSampleReports = 0; gLastHidMlux = 0; gLastHidHasColor = -1; gNowMs = 1000u;
     qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
     sheng_als_attach();
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
@@ -415,7 +432,38 @@ static void test_lifecycle(void)
     feed_ind_pb(5u, 0x10u, pb, n);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(320.75f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gHidReports == 1u && gLastHidMlux == 320750u && gBlUpdates == 0u);
+    CHECK(gHidReports == 1u && gHidSampleReports == 1u && gLastHidHasColor == 0 && gLastHidMlux == 320750u && gBlUpdates == 0u);
+    /* 6-channel ambient_light event forwards [IR, R, G, B] float32 bits with has_color == 1. */
+    {
+        uint8_t inner[40];
+        uint8_t fp[24];
+        wr32(fp + 0, f32_bits(62.0f));
+        wr32(fp + 4, f32_bits(62.0f));
+        wr32(fp + 8, f32_bits(139.0f));
+        wr32(fp + 12, f32_bits(790.0f));
+        wr32(fp + 16, f32_bits(1283.0f));
+        wr32(fp + 20, f32_bits(854.0f));
+        qshpb_writer iw;
+        qshpb_writer_init(&iw, inner, sizeof inner);
+        qshpb_put_bytes(&iw, 1u, fp, sizeof fp);
+        qshpb_put_uint64(&iw, 2u, 3u);
+        qshpb_writer w6;
+        size_t m1 = 0, m2 = 0;
+        qshpb_writer_init(&w6, pb, sizeof pb);
+        qshpb_submsg_begin(&w6, 1u, &m1);
+        qshpb_put_fixed64(&w6, 1u, als.low);
+        qshpb_put_fixed64(&w6, 2u, als.high);
+        qshpb_submsg_end(&w6, m1);
+        qshpb_submsg_begin(&w6, 2u, &m2);
+        qshpb_put_fixed32(&w6, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+        qshpb_put_bytes(&w6, 3u, inner, iw.pos);
+        qshpb_submsg_end(&w6, m2);
+        CHECK(w6.err == QSHPB_OK);
+        feed_ind_pb(5u, 0x10u, pb, w6.pos);
+        CHECK(gHidSampleReports == 2u && gLastHidHasColor == 1 && gLastHidMlux == 62000u);
+        CHECK(gLastHidIr == f32_bits(139.0f) && gLastHidR == f32_bits(790.0f) &&
+              gLastHidG == f32_bits(1283.0f) && gLastHidB == f32_bits(854.0f));
+    }
     gHidActive = 0;
 
     /* QMI RESP error extraction, error event decoding, and SUID mismatch telemetry */
@@ -555,6 +603,42 @@ static void test_als_hid_core(void)
     CHECK(strcmp(u0, u2) != 0);
 }
 
+static void test_stk3bcx_color(void)
+{
+    ShengAlsColorSample cs;
+    /* All 3 live tablet readings (58, 62, 68 lux) select mat_3 and yield ~4000-4100 K. */
+    CHECK(sheng_als_stk3bcx_compute(62000u, f32_bits(139.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 1);
+    CHECK(cs.valid == 1u && cs.mat_idx == 3u && cs.cct >= 3950.0 && cs.cct <= 4150.0);
+    CHECK(cs.xyz[1] == 62.0 && cs.xyz[0] > 0.0 && cs.xyz[2] > 0.0);
+
+    CHECK(sheng_als_stk3bcx_compute(58000u, f32_bits(141.0f), f32_bits(768.0f), f32_bits(1191.0f), f32_bits(789.0f), &cs) == 1);
+    CHECK(cs.valid == 1u && cs.mat_idx == 3u && cs.cct >= 3950.0 && cs.cct <= 4150.0);
+    CHECK(cs.xyz[1] == 58.0 && cs.xyz[0] > 0.0 && cs.xyz[2] > 0.0);
+
+    CHECK(sheng_als_stk3bcx_compute(68000u, f32_bits(138.0f), f32_bits(882.0f), f32_bits(1417.0f), f32_bits(950.0f), &cs) == 1);
+    CHECK(cs.valid == 1u && cs.mat_idx == 3u && cs.cct >= 3950.0 && cs.cct <= 4150.0);
+    CHECK(cs.xyz[1] == 68.0 && cs.xyz[0] > 0.0 && cs.xyz[2] > 0.0);
+
+    /* Matrix threshold selection: mat_0 (IR/G >= 4.0), mat_2 (1.2..3.2), mat_4 (< 0.07). */
+    (void)sheng_als_stk3bcx_compute(100000u, f32_bits(4500.0f), f32_bits(700.0f), f32_bits(1000.0f), f32_bits(700.0f), &cs);
+    CHECK(cs.mat_idx == 0u || cs.valid == 0u);
+    CHECK(sheng_als_stk3bcx_compute(100000u, f32_bits(1500.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 1);
+    CHECK(cs.mat_idx == 2u && cs.cct >= 1500.0 && cs.cct <= 15000.0);
+    CHECK(sheng_als_stk3bcx_compute(100000u, f32_bits(20.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 1);
+    CHECK(cs.mat_idx == 4u && cs.cct >= 1500.0 && cs.cct <= 15000.0);
+
+    /* Reject NaN, zero G, and dark lux. */
+    CHECK(sheng_als_stk3bcx_compute(62000u, 0x7FC00000u, f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 0 && !cs.valid);
+    CHECK(sheng_als_stk3bcx_compute(62000u, f32_bits(100.0f), f32_bits(790.0f), f32_bits(0.0f), f32_bits(854.0f), &cs) == 0 && !cs.valid);
+    CHECK(sheng_als_stk3bcx_compute(5u, f32_bits(139.0f), f32_bits(790.0f), f32_bits(1283.0f), f32_bits(854.0f), &cs) == 0 && !cs.valid);
+
+    /* Planckian D65 sanity: x ~ 0.313, y ~ 0.329, Y = 100. */
+    double xyz[3] = {0.0, 0.0, 0.0};
+    sheng_als_planckian_xyz(6500.0, 100.0, xyz);
+    double sum = xyz[0] + xyz[1] + xyz[2];
+    CHECK(xyz[1] == 100.0 && xyz[0] / sum > 0.30 && xyz[0] / sum < 0.33 && xyz[2] / sum > 0.34 && xyz[2] / sum < 0.38);
+}
+
 int main(void)
 {
     test_pb_edge_cases();
@@ -562,6 +646,7 @@ int main(void)
     test_controller_behavior();
     test_lifecycle();
     test_als_hid_core();
+    test_stk3bcx_color();
     printf("PASS qsh_als: %u checks\n", gChecks);
     return 0;
 }

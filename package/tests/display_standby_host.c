@@ -62,6 +62,17 @@ static void test_dsi_6g_offsets_and_dcs_packing(void)
     CHECK(pkt[0] == 0x51u && pkt[1] == 0x7fu && pkt[2] == 0x95u && pkt[3] == 0x00u);
     CHECK(sheng_dsi_pack_dcs_short_u32(2u, 0x51u, 1, 0x7fu, 0) == 0x00957f51u);
 
+    // 2-byte DCS long write (0x39) for HS batched mode switching (long=0x40, optional last=0x80, 0xff pad).
+    uint8_t lpkt[8];
+    sheng_dsi_pack_dcs2_long(0xffu, 0x10u, 0, lpkt);
+    CHECK(lpkt[0] == 2u && lpkt[1] == 0u && lpkt[2] == 0x39u && lpkt[3] == 0x40u &&
+          lpkt[4] == 0xffu && lpkt[5] == 0x10u && lpkt[6] == 0xffu && lpkt[7] == 0xffu);
+    sheng_dsi_pack_dcs2_long(0xb3u, 0x80u, 1, lpkt);
+    CHECK(lpkt[0] == 2u && lpkt[1] == 0u && lpkt[2] == 0x39u && lpkt[3] == 0xc0u &&
+          lpkt[4] == 0xb3u && lpkt[5] == 0x80u && lpkt[6] == 0xffu && lpkt[7] == 0xffu);
+    CHECK(sheng_dsi_reg_off(SHENG_DSI_XML_TIMING_FLUSH) == 0x1e4u);
+    CHECK(sheng_dsi_reg_off(SHENG_DSI_XML_TIMING_DB) == 0x1e8u);
+
     // DSI_CTRL LP CMD & paused masks (live bootloader ctrl = 0x1f7).
     CHECK(sheng_dsi_ctrl_for_lp_cmd(0x1f7u) == 0x1f5u);
     CHECK(sheng_dsi_ctrl_paused(0x1f7u) == 0x1f0u);

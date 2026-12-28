@@ -436,6 +436,7 @@ extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
 extern char native_fastrpc_misses[192] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_als_hid_color[8] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   const size_t cap = 2304u;
@@ -534,6 +535,14 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *h = native_als_hid_stats;
     int n = snprintf(text + at, cap - at, f_alshid,
                      h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_hid_color) {
+    static const char f_alscol[] BDE_DC =
+      "als-color: en=%d valid=%d cct=%d mat=%d irg=%d xm=%d zm=%d tx=%d\n";
+    const volatile int32_t *c = native_als_hid_color;
+    int n = snprintf(text + at, cap - at, f_alscol,
+                     c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
 #pragma clang diagnostic pop
@@ -1126,6 +1135,45 @@ static int unixnu_dpu9_avr SYSCTL_HANDLER_ARGS {
 static const char d_dpu9_avr[] BDE_DC = "SM8550 DPU 9.0 static-screen AVR mode (0=off, 1=auto 120/60, 2=force-60)";
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu9_avr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_dpu9_avr, "I", d_dpu9_avr);
+
+extern volatile uint32_t native_dpu9_mode_diag[16] __attribute__((weak_import));
+extern int native_dpu9_set_refresh_hz(uint32_t hz) __attribute__((weak_import));
+extern uint32_t native_dpu9_get_refresh_hz(void) __attribute__((weak_import));
+
+static int unixnu_dpu9_mode_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_mode_diag) return ENOTSUP;
+  char text[256];
+  const volatile uint32_t *m = native_dpu9_mode_diag;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_mode[] BDE_DC =
+      "hz=%u sw=%u err=%d ms=%u dcs=%u/%u b_hs=%x b_vp=%u b_dh=%x b_datah=%x b_pf=%u b_dtot=%x c_hs=%x c_vp=%u\n";
+  const int n = snprintf(text, sizeof text, f_mode,
+                         m[0], m[1], (int)m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13]);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_dpu9_mode_diag[] BDE_DC = "SM8550 DPU 9.0 seamless refresh-rate mode switcher telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_mode_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_mode_diag, "A", d_dpu9_mode_diag);
+
+static int unixnu_dpu9_refresh SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_get_refresh_hz || !&native_dpu9_set_refresh_hz) return ENOTSUP;
+  int value = (int)native_dpu9_get_refresh_hz();
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value != 60 && value != 90 && value != 120 && value != 144) return EINVAL;
+  return native_dpu9_set_refresh_hz((uint32_t)value) == 0 ? 0 : EIO;
+}
+static const char d_dpu9_refresh[] BDE_DC = "SM8550 DPU 9.0 NT36532E seamless refresh rate (60, 90, 120, 144 Hz)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu9_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_refresh, "I", d_dpu9_refresh);
 
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
