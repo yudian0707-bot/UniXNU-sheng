@@ -641,6 +641,12 @@ jobs:
                   print(f'CDHash {macho.name}: {h}')
                   cdhashes.append(h)
 
+              # Include sheng-osk (v1.0.1 eb92e70e) and ShengTouchKeyboard.app CDHashes for AMFI trustcache.
+              cdhashes.extend([
+                  'f0096531a3b9ec9636c642cf365eb11f5b4e84dc',
+                  'e16d040470ba91ee484b6ece842f0070055e9ab4',
+              ])
+
               subprocess.run(
                   [sys.executable, str(core / 'scripts/trust-append-module.py'),
                    str(trust_path), str(trust_out), *cdhashes],
