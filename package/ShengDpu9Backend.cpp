@@ -3981,7 +3981,7 @@ void avrStretchLocked(Dpu9State &st) {
 #ifndef SHENG_DPU9_HOST_TEST
 void avrIdleCallback(thread_call_param_t, thread_call_param_t)
 #else
-void avrIdleCallback(void *, void *)
+[[maybe_unused]] void avrIdleCallback(void *, void *)
 #endif
 {
     avrLock();
