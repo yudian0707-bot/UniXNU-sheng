@@ -1180,11 +1180,11 @@ extern size_t sheng_turnip_gpu_describe(char *out, size_t size) __attribute__((w
 static int unixnu_turnip_gpu SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_turnip_gpu_describe) return ENOENT;
-  char *text = (char *)IOMallocData(2048);
+  char *text = (char *)IOMallocData(4096);
   if (!text) return ENOMEM;
-  const size_t len = sheng_turnip_gpu_describe(text, 2048);
+  const size_t len = sheng_turnip_gpu_describe(text, 4096);
   const int error = len ? SYSCTL_OUT(req, text, len + 1) : ENOENT;
-  IOFreeData(text, 2048);
+  IOFreeData(text, 4096);
   return error;
 }
 static const char d_turnip_gpu[] BDE_DC = "TurnipMetal A740 GPU status";

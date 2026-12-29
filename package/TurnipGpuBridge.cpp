@@ -69,6 +69,8 @@ constexpr uint32_t kRegCpBvIb1Base = 0x00a6du;
 constexpr uint32_t kRegCpBvIb1Rem = 0x00a70u;
 constexpr uint32_t kRegCpBvIb2Base = 0x00a71u;
 constexpr uint32_t kRegCpBvIb2Rem = 0x00a74u;
+constexpr uint32_t kRegCpBvSqeStatAddr = 0x00a87u;
+constexpr uint32_t kRegCpBvSqeStatData = 0x00a88u;
 constexpr uint32_t kRegCpBvRoqAvailIb1 = 0x00a90u;
 constexpr uint32_t kRegCpBvRoqAvailIb2 = 0x00a91u;
 constexpr uint32_t kRegCpBvRbRptrAddr = 0x00a98u;
@@ -835,18 +837,23 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         ib2Addr = (uint64_t(ib2Hi) << 32) | ib2Lo;
         const uint64_t bvIb1 = (uint64_t(gOps.gpuRd(kRegCpBvIb1Base + 1u)) << 32) | gOps.gpuRd(kRegCpBvIb1Base);
         const uint64_t bvIb2 = (uint64_t(gOps.gpuRd(kRegCpBvIb2Base + 1u)) << 32) | gOps.gpuRd(kRegCpBvIb2Base);
-        uint32_t sqePc = 0u;
+        uint32_t sqePc = 0u, sqeOp = 0u, bvSqePc = 0u, bvSqeOp = 0u;
         if (gOps.gpuWr) {
             gOps.gpuWr(kRegCpSqeStatAddr, 0u);
             sqePc = gOps.gpuRd(kRegCpSqeStatData);
+            sqeOp = gOps.gpuRd(kRegCpSqeStatData);
+            gOps.gpuWr(kRegCpBvSqeStatAddr, 0u);
+            bvSqePc = gOps.gpuRd(kRegCpBvSqeStatData);
+            bvSqeOp = gOps.gpuRd(kRegCpBvSqeStatData);
         }
         const volatile uint32_t *m0 = static_cast<const volatile uint32_t *>(gMemptrsMem[0].mapping());
-        add("regs: rbbm=%#x/%#x/%#x/%#x int0=%#x cphw=%#x cpi=%#x prot=%#x scr2=%#x swcntl=%#x sqepc=%#x\n",
+        add("regs: rbbm=%#x/%#x/%#x/%#x int0=%#x cphw=%#x cpi=%#x prot=%#x scr2=%#x swcntl=%#x sqe=%#x/%#x bvsqe=%#x/%#x\n",
             gOps.gpuRd(kRegRbbmStatus), gOps.gpuRd(kRegRbbmStatus1),
             gOps.gpuRd(kRegRbbmStatus2), gOps.gpuRd(kRegRbbmStatus3),
             gOps.gpuRd(kRegRbbmInt0Status), gOps.gpuRd(kRegCpHwFault),
             gOps.gpuRd(kRegCpIntStatus), gOps.gpuRd(kRegCpProtectStatus),
-            gOps.gpuRd(A740_CP_SCRATCH_REG2), gOps.gpuRd(A740_CP_CONTEXT_SWITCH_CNTL), sqePc);
+            gOps.gpuRd(A740_CP_SCRATCH_REG2), gOps.gpuRd(A740_CP_CONTEXT_SWITCH_CNTL),
+            sqePc, sqeOp, bvSqePc, bvSqeOp);
         add("br: rptr=%#x wptr=%#x ib1=%#llx/%u ib2=%#llx/%u roq=%#x/%#x m0=(%u,%u,%u,%u)\n",
             curRptr, gOps.gpuRd(A740_CP_RB_WPTR),
             static_cast<unsigned long long>(ib1Addr), gOps.gpuRd(kRegCpIb1Rem),
@@ -883,7 +890,7 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         const uint32_t start = (curRptr - 16u) & mask;
         add("r0[%#x..+24]:", start);
         for (uint32_t i = 0; i < 24u; ++i) add(" %08x", r0w[(start + i) & mask]);
-        add("\n");
+        add("%s", "\n");
     }
     if (ib1Addr && !(ib1Addr & 3u)) {
         uint64_t pa = 0u;
@@ -894,7 +901,7 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
             if (nw && readPhysBytes(pa, w, nw * 4u)) {
                 add("ib1@%#llx(pa=%#llx):", static_cast<unsigned long long>(ib1Addr), static_cast<unsigned long long>(pa));
                 for (size_t i = 0; i < nw; ++i) add(" %08x", w[i]);
-                add("\n");
+                add("%s", "\n");
             }
         }
     }
@@ -907,7 +914,7 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
             if (nw && readPhysBytes(pa, w, nw * 4u)) {
                 add("ib2@%#llx(pa=%#llx):", static_cast<unsigned long long>(ib2Addr), static_cast<unsigned long long>(pa));
                 for (size_t i = 0; i < nw; ++i) add(" %08x", w[i]);
-                add("\n");
+                add("%s", "\n");
             }
         }
     }

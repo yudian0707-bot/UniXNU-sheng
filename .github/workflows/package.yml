@@ -459,6 +459,10 @@ jobs:
             export UNIXNU_LAB_PASSWORD="password"
             echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
           fi
+          if ! xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -dM -E - </dev/null | grep -q __ARM_ARCH_8_2__; then
+            export XNU_EXTRA_CFLAGS="-march=armv8.2-a -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+            echo "Enabled -march=armv8.2-a in XNU_EXTRA_CFLAGS for CAS os_atomic_rmw_loop() on $(xcodebuild -version | tr '\n' ' ')"
+          fi
           args=(
             --os "$OS_PROFILE"
             --page-size "$PAGE_SIZE"
