@@ -274,7 +274,11 @@ jobs:
           git -C UniXNU-sm8550-common checkout -q FETCH_HEAD
           python3 device/scripts/check-dpu9-backend-host.py
           rm -rf UniXNU-sm8550-common
-          ARM_SMMU_4K_DIR="$(pwd)/UniXNU/kits/ArmSmmu4K" sh device/drivers/QcomIris/tools/check.sh
+          if [ "$(uname -m)" = "arm64" ]; then
+            ARM_SMMU_4K_DIR="$(pwd)/UniXNU/kits/ArmSmmu4K" sh device/drivers/QcomIris/tools/check.sh
+          else
+            echo "Skipping arm64-inline-asm QcomIris host check on $(uname -m)"
+          fi
 
       - name: tools
         run: |
