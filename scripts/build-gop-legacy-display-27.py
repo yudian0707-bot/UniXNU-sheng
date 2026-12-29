@@ -105,23 +105,20 @@ PROTOTYPES = abi.get('prototypes', PROTOTYPES)
 if MACOS and BUILD == '26C5035r':
     # Wire Night Shift / True Tone (slot 309) and brightness correction (slot 314) via verified
     # 25IOMobileFramebufferLegacy aliases matching _ZN19IOMobileFramebuffer10set_matrixEjPA3_A3_Ky (0x8901)
-    # and _ZN19IOMobileFramebuffer23setBrightnessCorrectionEj (0x15d0), plus get_block (slot 333, div 0x09f0)
-    # and get_block_size (slot 339, div 0x007d) for multi-Hz refresh switching without mutating the JSON fixture.
+    # and _ZN19IOMobileFramebuffer23setBrightnessCorrectionEj (0x15d0), plus get_block_size (slot 339,
+    # div 0x007d) for multi-Hz refresh switching without mutating the JSON fixture (slot 333 is already
+    # wired by upstream as getDigitalModeBlock).
     abi['methods']['set_matrix'] = 309
     abi['methods']['setBrightnessCorrection'] = 314
-    abi['methods']['getBlock'] = 333
     abi['methods']['getBlockSize'] = 339
     PROTOTYPES['set_matrix'] = 'IOReturn set_matrix(unsigned int,const unsigned long long (*)[3][3])'
     PROTOTYPES['setBrightnessCorrection'] = 'IOReturn setBrightnessCorrection(unsigned int)'
-    PROTOTYPES['getBlock'] = 'IOReturn getBlock(task_t,unsigned int,unsigned int,const unsigned long long *,unsigned int,unsigned char *,unsigned long) const'
     PROTOTYPES['getBlockSize'] = 'IOReturn getBlockSize(task_t,unsigned int,unsigned int *)'
     abi['names'].pop('opaque309', None)
     abi['names'].pop('opaque314', None)
-    abi['names'].pop('opaque333', None)
     abi['names'].pop('opaque339', None)
     abi['names']['set_matrix'] = ['opaque309_106289', 'EjPA3_A3_Ky']
     abi['names']['setBrightnessCorrection'] = ['opaque314_192180', 'Ej']
-    abi['names']['getBlock'] = ['opaque333_216042', 'EP4taskjjPKyjPhm']
     abi['names']['getBlockSize'] = ['opaque339_110765', 'EP4taskjPj']
 by_slot = {slot: name for name, slot in abi['methods'].items()}
 if MACOS:
@@ -352,6 +349,7 @@ if paired:
         '        return kIOReturnSuccess;\n'
         '    }'
     )
+    dmb_anchor = '        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(kDisplayTimingID)};'
     for label, anchor in (
         ('class', cls_anchor),
         ('swapSetColorMatrix', mtx_anchor),
@@ -359,6 +357,7 @@ if paired:
         ('publishDisplayAttributes head', pub_head_anchor),
         ('publishDisplayAttributes done', pub_done_anchor),
         ('setDigitalOutMode', dom_anchor),
+        ('getDigitalModeBlock', dmb_anchor),
     ):
         require(nld_orig.count(anchor) == 1, f'Unique NativeLegacyDisplay {label} anchor (found {nld_orig.count(anchor)})')
     turnip_dir = Path(os.environ.get('TURNIP_METAL_DIR') or (ROOT / 'kits/sheng').resolve().parent.parent / 'TurnipMetal')
@@ -450,14 +449,11 @@ if paired:
         '        if(block!=65u)return kIOReturnUnsupported;\n'
         '        if(!bytes)return kIOReturnBadArgument;\n'
         '        *bytes=44u;return kIOReturnSuccess;\n'
-        '    }\n'
-        '    IOReturn getBlock(task_t,unsigned int block,unsigned int offset,const unsigned long long *,unsigned int,unsigned char *output,unsigned long length) const override {\n'
-        '        if(block!=65u)return kIOReturnUnsupported;\n'
-        '        if(offset!=0u || !output || length!=44u)return kIOReturnBadArgument;\n'
-        '        const uint32_t mode[11]={0u,uint32_t(kDisplayColorID),__atomic_load_n(&shengTimingID,__ATOMIC_ACQUIRE)};\n'
-        '        memcpy(output,mode,sizeof(mode));\n'
-        '        return kIOReturnSuccess;\n'
         '    }',
+        1,
+    ).replace(
+        dmb_anchor,
+        '        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),__atomic_load_n(&shengTimingID,__ATOMIC_ACQUIRE)};',
         1,
     ).replace(
         get_refresh_anchor,
