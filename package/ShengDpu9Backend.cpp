@@ -2506,7 +2506,10 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
     } else {
         st->blanked = false;
         st->hasLayout = false; // force full re-program on next present
-        dpu9ReplayPcc(*st);
+        {
+            DpuMmioGuard mmio;
+            if (mmio.entered()) dpu9ReplayPcc(*st);
+        }
         avrUnblock();
     }
     syncUbwcDiag();
@@ -3693,7 +3696,10 @@ int native_dpu9_set_matrix(uint32_t location, const uint64_t *raw9) {
     if (!raw9) {
         gPcc.macMatrix = sm8550_dpu9::kUnityMatrix;
         gPcc.correctionQ16 = 65536u;
-        applyPccLocked(gDpu9);
+        {
+            DpuMmioGuard mmio;
+            if (mmio.entered()) applyPccLocked(gDpu9);
+        }
         pccUnlock();
         return 0;
     }
@@ -4464,7 +4470,10 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         modeSyncDiagLocked(st);
         return -1;
     }
-    modeCaptureBaselineLocked(st);
+    if (!gMode.base.valid) {
+        DpuMmioGuard baseMmio;
+        if (baseMmio.entered()) modeCaptureBaselineLocked(st);
+    }
     if (!gMode.base.valid) {
         gMode.lastErr = -1;
         modeSyncDiagLocked(st);
