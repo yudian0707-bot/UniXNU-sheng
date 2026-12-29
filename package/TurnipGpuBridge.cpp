@@ -130,6 +130,14 @@ volatile uint32_t gFaultCount = 0u;
 volatile uint32_t gLastFaultStatus = 0u;
 volatile uint32_t gLastFaultFsr = 0u;
 volatile uint64_t gLastFaultFar = 0u;
+volatile uint32_t gFirstFaultStatus = 0u;
+volatile uint32_t gFirstFaultFsr = 0u;
+volatile uint32_t gFirstFaultFsynr = 0u;
+volatile uint64_t gFirstFaultFar = 0u;
+volatile uint32_t gFirstSmmuFsr = 0u;
+volatile uint32_t gFirstSmmuFsynr = 0u;
+volatile uint64_t gFirstSmmuFar = 0u;
+volatile uint64_t gBootFarBefore = 0u;
 volatile uint32_t gBootZapOk = 0u;
 volatile uint32_t gBootBeginStatus = 0u;
 volatile uint32_t gBootNopOk = 0u;
@@ -335,6 +343,19 @@ void turnipGpuIrq(void *)
         if (readSmmuFault(&fsr, &far, &fsynr)) {
             __atomic_store_n(&gLastFaultFsr, fsr, __ATOMIC_RELAXED);
             __atomic_store_n(&gLastFaultFar, far, __ATOMIC_RELAXED);
+            if (n == 1u) {
+                __atomic_store_n(&gFirstFaultStatus, status, __ATOMIC_RELAXED);
+                __atomic_store_n(&gFirstFaultFsr, fsr, __ATOMIC_RELAXED);
+                __atomic_store_n(&gFirstFaultFsynr, fsynr, __ATOMIC_RELAXED);
+                __atomic_store_n(&gFirstFaultFar, far, __ATOMIC_RELAXED);
+            }
+            if ((fsr & ~0x600u) && __atomic_load_n(&gFirstSmmuFsr, __ATOMIC_RELAXED) == 0u) {
+                __atomic_store_n(&gFirstSmmuFsr, fsr, __ATOMIC_RELAXED);
+                __atomic_store_n(&gFirstSmmuFsynr, fsynr, __ATOMIC_RELAXED);
+                __atomic_store_n(&gFirstSmmuFar, far, __ATOMIC_RELAXED);
+            }
+        } else if (n == 1u) {
+            __atomic_store_n(&gFirstFaultStatus, status, __ATOMIC_RELAXED);
         }
         if (n >= 16u) {
             gOps.gpuWr(kRegRbbmInt0Mask, kIrqMask & ~kFaultIrqMask);
@@ -450,6 +471,19 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     (void)gSmmuIo.barrier(gSmmuIo.cookie);
     ArmSmmu4KProgramResult actlrTlb{};
     (void)ArmSmmu4KSyncContextTlb(&gSmmuIo, gContextOffset, kGpuAsid, 1u, 1000u, &actlrTlb);
+    {
+        uint32_t initFsr = 0u, initFsynr = 0u;
+        uint64_t initFar = 0u;
+        if (readSmmuFault(&initFsr, &initFar, &initFsynr)) {
+            __atomic_store_n(&gBootFarBefore, initFar, __ATOMIC_RELAXED);
+            const uint32_t stale = initFsr & ~0x600u;
+            if (stale) {
+                if (stale & (1u << 30)) (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x08u, 1u);
+                (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x58u, stale);
+                (void)gSmmuIo.barrier(gSmmuIo.cookie);
+            }
+        }
+    }
 
     const GpuWalker walker{nullptr, gSmmuRoot, walkerFlush, walkerStill, walkerSettle, walkerFault, walkerDiscard};
     status = gTurnipSpace.attach(walker);
@@ -460,23 +494,25 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     }
 
     // 4. Allocate and map fixed kernel buffers below 512 MiB (all contiguous=false to avoid OOM).
-    const unsigned rwPriv = ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged;
-    const unsigned rxPriv = ArmSmmu4KRead | ArmSmmu4KExecute | ArmSmmu4KPrivileged;
+    // Match NativeAdrenoGpuContext (unprivileged R/W and R/X) so unprivileged IB1 self-test,
+    // BV timestamp writes, and postambles never hit an A740 APRIV permission fault.
+    const unsigned rwKern = ArmSmmu4KRead | ArmSmmu4KWrite;
+    const unsigned rxKern = ArmSmmu4KRead | ArmSmmu4KExecute;
     status = allocMapKernelBuf(gZeroMem, gZeroRange, kZeroPageIova, kZeroPageBytes, ArmSmmu4KRead, false);
-    if (!status) status = allocMapKernelBuf(gSqeMem, gSqeRange, kSqeIova, kSqeBytes, rxPriv, false);
-    if (!status) status = allocMapKernelBuf(gPwrupMem, gPwrupRange, kPwrupIova, GpuPageSize, rwPriv, false);
-    if (!status) status = allocMapKernelBuf(gScratchMem, gScratchRange, kScratchIova, GpuPageSize, rwPriv, false);
-    if (!status) status = allocMapKernelBuf(gSmmuInfoMem, gSmmuInfoRange, kSmmuInfoIova, GpuPageSize, rwPriv, false);
-    if (!status) status = allocMapKernelBuf(gPostambleMem, gPostambleRange, kPostambleIova, GpuPageSize, rwPriv, false);
+    if (!status) status = allocMapKernelBuf(gSqeMem, gSqeRange, kSqeIova, kSqeBytes, rxKern, false);
+    if (!status) status = allocMapKernelBuf(gPwrupMem, gPwrupRange, kPwrupIova, GpuPageSize, rwKern, false);
+    if (!status) status = allocMapKernelBuf(gScratchMem, gScratchRange, kScratchIova, GpuPageSize, rwKern, false);
+    if (!status) status = allocMapKernelBuf(gSmmuInfoMem, gSmmuInfoRange, kSmmuInfoIova, GpuPageSize, rwKern, false);
+    if (!status) status = allocMapKernelBuf(gPostambleMem, gPostambleRange, kPostambleIova, GpuPageSize, rwKern, false);
     for (unsigned r = 0; !status && r < GpuRings::Count; ++r) {
         status = allocMapKernelBuf(gRingMem[r], gRingRange[r], kRingIovaBase + uint64_t(r) * A740_RING_BYTES,
-                                   A740_RING_BYTES, rwPriv, false);
+                                   A740_RING_BYTES, rwKern, false);
         if (!status)
             status = allocMapKernelBuf(gMemptrsMem[r], gMemptrsRange[r], kMemptrsIovaBase + uint64_t(r) * GpuPageSize,
-                                       GpuPageSize, rwPriv, false);
+                                       GpuPageSize, rwKern, false);
         if (!status)
             status = allocMapKernelBuf(gRecordMem[r], gRecordRange[r], kRecordIovaBase + uint64_t(r) * kRecordIovaStride,
-                                       A740_PREEMPT_RECORD_BYTES, rwPriv, false);
+                                       A740_PREEMPT_RECORD_BYTES, rwKern, false);
     }
     if (status) {
         snprintf(row, sizeof(row), "T kbuf %x", unsigned(status));
@@ -825,6 +861,15 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         __atomic_load_n(&gLastFaultFsr, __ATOMIC_RELAXED), curFsr,
         static_cast<unsigned long long>(__atomic_load_n(&gLastFaultFar, __ATOMIC_RELAXED)),
         native_adreno_cp_aperture[0], native_adreno_cp_aperture[1]);
+    add("first: int=%#x fsr=%#x fsynr=%#x far=%#llx | smmu: fsr=%#x fsynr=%#x far=%#llx | boot_far=%#llx\n",
+        __atomic_load_n(&gFirstFaultStatus, __ATOMIC_RELAXED),
+        __atomic_load_n(&gFirstFaultFsr, __ATOMIC_RELAXED),
+        __atomic_load_n(&gFirstFaultFsynr, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gFirstFaultFar, __ATOMIC_RELAXED)),
+        __atomic_load_n(&gFirstSmmuFsr, __ATOMIC_RELAXED),
+        __atomic_load_n(&gFirstSmmuFsynr, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gFirstSmmuFar, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gBootFarBefore, __ATOMIC_RELAXED)));
     uint64_t ib1Addr = 0u, ib2Addr = 0u;
     uint32_t curRptr = 0u;
     if (gOps.gpuRd) {
@@ -896,8 +941,8 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         uint64_t pa = 0u;
         if (translateIova(ib1Addr, &pa)) {
             const size_t avail = 4096u - size_t(pa & 0xfffULL);
-            const size_t nw = avail / 4u < 32u ? avail / 4u : 32u;
-            uint32_t w[32]{};
+            const size_t nw = avail / 4u < 64u ? avail / 4u : 64u;
+            uint32_t w[64]{};
             if (nw && readPhysBytes(pa, w, nw * 4u)) {
                 add("ib1@%#llx(pa=%#llx):", static_cast<unsigned long long>(ib1Addr), static_cast<unsigned long long>(pa));
                 for (size_t i = 0; i < nw; ++i) add(" %08x", w[i]);
