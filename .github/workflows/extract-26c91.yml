@@ -1,0 +1,574 @@
+name: extract-26c91
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (namespace-profile-macos26 Apple Silicon)"
+        type: string
+        default: "namespace-profile-macos26"
+      build_userdata:
+        description: "Also build & upload non-destructive userdata-root-26C91.sparse.img.zst parts"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  extract:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: false
+
+      - name: checkout pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 44ed3bf26dbbb74b9711cd4b975dabee67ca78bf
+          path: UniXNU
+          submodules: false
+
+      - name: install tools
+        run: |
+          brew install blacktop/tap/ipsw zstd openssl@3
+          df -h
+
+      - name: fetch 26C91 kernelcache + oracle and generate 8 ABI fixtures
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, plistlib, shutil, subprocess, sys, zipfile
+
+          root = pathlib.Path('UniXNU').resolve()
+          device = pathlib.Path('device').resolve()
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.ipsw import RangeFile, im4p_payload
+
+          IPSW_URL = 'https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw'
+          out = pathlib.Path('work26c91').resolve()
+          out.mkdir(parents=True, exist_ok=True)
+          abi_dir = out / 'abi'
+          abi_dir.mkdir(exist_ok=True)
+
+          def extract_member(zf, member_path, dst):
+              with zf.open(member_path) as src, open(dst, 'wb') as f:
+                  shutil.copyfileobj(src, f, 8 << 20)
+              print(f'extracted {member_path} -> {dst.name} ({dst.stat().st_size} B)', flush=True)
+
+          def decompress_im4p_kc(src, dst):
+              import struct
+              payload = im4p_payload(src.read_bytes())
+              packed = dst.with_suffix('.lzfse')
+              fat_path = dst.with_suffix('.fat')
+              packed.write_bytes(payload)
+              subprocess.run(['/usr/bin/compression_tool', '-decode', '-a', 'lzfse', '-i', str(packed), '-o', str(fat_path)], check=True)
+              fat = fat_path.read_bytes()
+              if fat[:4] == b'\xca\xfe\xba\xbe':
+                  count = struct.unpack('>I', fat[4:8])[0]
+                  slices = [struct.unpack('>5I', fat[8 + 20 * i:28 + 20 * i]) for i in range(count)]
+                  arm64 = [s for s in slices if s[0] == 0x0100000c]
+                  if len(arm64) != 1:
+                      raise SystemExit('expected exactly one arm64 slice in kernelcache')
+                  _, _, offset, size, _ = arm64[0]
+                  fat = fat[offset:offset + size]
+              packed.unlink(missing_ok=True)
+              fat_path.unlink(missing_ok=True)
+              if fat[:4] != b'\xcf\xfa\xed\xfe':
+                  raise SystemExit(f'{src}: decompressed kernelcache is not 64-bit Mach-O')
+              dst.write_bytes(fat)
+              return hashlib.sha256(fat).hexdigest()
+
+          rf = RangeFile(IPSW_URL)
+          zf = zipfile.ZipFile(rf)
+          names = zf.namelist()
+          kc_name = 'kernelcache.release.mac17j'
+          vma_cands = [n for n in names if n.startswith('kernelcache.release.vma')]
+          print('oracle candidates:', vma_cands, flush=True)
+          oracle_name = 'kernelcache.release.vma2' if 'kernelcache.release.vma2' in vma_cands else vma_cands[0]
+
+          kc_im4p = out / kc_name
+          or_im4p = out / oracle_name
+          extract_member(zf, kc_name, kc_im4p)
+          extract_member(zf, oracle_name, or_im4p)
+
+          kc_dec = out / 'kernelcache.decompressed'
+          or_dec = out / 'oracle.decompressed'
+          kc_sha = decompress_im4p_kc(kc_im4p, kc_dec)
+          or_sha = decompress_im4p_kc(or_im4p, or_dec)
+          print(f'kernelcache.decompressed: {kc_dec.stat().st_size} B sha256={kc_sha}', flush=True)
+          print(f'oracle.decompressed ({oracle_name}): {or_dec.stat().st_size} B sha256={or_sha}', flush=True)
+
+          env = dict(os.environ, UNIXNU_ROOT=str(root))
+          # 1. Generate 6 fixtures via gen-board-abi.py (writes into device/scripts/*-26C91.json)
+          subprocess.run(
+              [sys.executable, str(device / 'scripts/gen-board-abi.py'),
+               '--kernelcache', str(kc_dec), '--oracle', str(or_dec),
+               '--build', '26C91', '--reference-build', '26C5035r'],
+              env=env, check=True,
+          )
+          # 2. Generate hid-event-service-26C91.json
+          subprocess.run(
+              [sys.executable, str(device / 'scripts/gen-hid-event-service-abi.py'),
+               '--kernelcache', str(kc_dec),
+               '--output', str(device / 'scripts/hid-event-service-26C91.json')],
+              env=env, check=True,
+          )
+          # 3. Generate usb-uvc-26C91.json
+          subprocess.run(
+              [sys.executable, str(device / 'scripts/gen-usb-uvc-abi.py'),
+               '--kernelcache', str(kc_dec),
+               '--reference', str(device / 'scripts/usb-uvc-26C5035r.json'),
+               '--output', str(device / 'scripts/usb-uvc-26C91.json')],
+              env=env, check=True,
+          )
+          # Copy all 8 fixtures to out/abi
+          for p in sorted((device / 'scripts').glob('*-26C91.json')):
+              shutil.copy2(p, abi_dir / p.name)
+              print('staged ABI fixture:', p.name, p.stat().st_size, 'B')
+
+          # Verify the 4 IOMobileFramebufferLegacy extra slots by diversity (0x8901, 0x15d0, 0x09f0, 0x007d)
+          leg = json.loads((abi_dir / 'legacy-display-26C91.json').read_text())
+          want_divs = {
+              'set_matrix': 0x8901,
+              'setBrightnessCorrection': 0x15d0,
+              'getBlock': 0x09f0,
+              'getBlockSize': 0x007d,
+          }
+          extra_slots = {}
+          for label, want in want_divs.items():
+              hits = [i for i, (_, d) in enumerate(leg['slots']) if int(d, 16) == want]
+              extra_slots[label] = hits
+              print(f'legacy extra slot {label} ({want:#x}): {hits}')
+
+          # Save partial summary
+          (out / 'kc-summary.json').write_text(json.dumps({
+              'kernelcache_name': kc_name,
+              'kernelcache_sha256': kc_sha,
+              'oracle_name': oracle_name,
+              'oracle_sha256': or_sha,
+              'legacy_extra_slots': extra_slots,
+          }, indent=2) + '\n')
+          PY
+
+      - name: extract OS/SystemOS/App images, root policies, and 7 text_fixups
+        env:
+          BUILD_USERDATA: ${{ inputs.build_userdata }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, plistlib, re, shutil, struct, subprocess, sys, zipfile
+
+          root = pathlib.Path('UniXNU').resolve()
+          device = pathlib.Path('device').resolve()
+          out = pathlib.Path('work26c91').resolve()
+          sys.path.insert(0, str(root / 'scripts'))
+          from unixnu.ipsw import RangeFile
+
+          IPSW_URL = 'https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw'
+          # Exact pinned members from Apple 26C91 BuildManifest (k114cap)
+          MEMBERS = [
+              ('OS',       '141-78788-090.dmg.aea', 'efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02'),
+              ('SystemOS', '141-78703-092.dmg.aea', 'fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc'),
+              ('App',      '141-78526-093.dmg',     'dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326'),
+          ]
+
+          dmg_dir = out / 'dmgs'
+          raw_dir = out / 'raw'
+          dmg_dir.mkdir(exist_ok=True)
+          raw_dir.mkdir(exist_ok=True)
+
+          rf = RangeFile(IPSW_URL)
+          zf = zipfile.ZipFile(rf)
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(8 << 20), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def attach_ro(dmg, mount=False):
+              cmd = ['hdiutil', 'attach', '-readonly', '-noverify', '-noautofsck', '-plist']
+              if not mount:
+                  cmd.append('-nomount')
+              cmd.append(str(dmg))
+              pl = plistlib.loads(subprocess.check_output(cmd))
+              whole = None
+              mountpoint = None
+              apfs_vol_uuid = None
+              for ent in pl.get('system-entities', []):
+                  dev = ent.get('dev-entry')
+                  if dev and whole is None and re.fullmatch(r'/dev/disk\d+', dev):
+                      whole = dev
+                  if ent.get('mount-point'):
+                      mountpoint = ent['mount-point']
+                  if ent.get('content-hint') == 'Apple_APFS' or ent.get('volume-kind') == 'apfs':
+                      pass
+              # Query APFS volume UUIDs via diskutil apfs list -plist
+              apfs_pl = plistlib.loads(subprocess.check_output(['diskutil', 'apfs', 'list', '-plist']))
+              for cont in apfs_pl.get('Containers', []):
+                  pstores = [p.get('DeviceIdentifier', '') for p in cont.get('PhysicalStores', [])]
+                  if any(ps.startswith(whole.replace('/dev/', '')) for ps in pstores):
+                      vols = cont.get('Volumes', [])
+                      if vols:
+                          apfs_vol_uuid = vols[0].get('APFSVolumeUUID')
+                          if mount and not mountpoint:
+                              mountpoint = vols[0].get('MountPoint')
+              return whole, mountpoint, apfs_vol_uuid
+
+          raw_info = {}
+          dmgs = {}
+          for name, member, expected_plain_sha in MEMBERS:
+              dst = dmg_dir / member
+              print(f'[{name}] downloading {member} from Apple CDN (64-way parallel ranges)...', flush=True)
+              with zf.open(member) as src, open(dst, 'wb') as f:
+                  with rf.prefetch(rf.tell(), zf.getinfo(member).compress_size, 64):
+                      shutil.copyfileobj(src, f, 8 << 20)
+              if member.endswith('.aea'):
+                  plain = dmg_dir / member[:-4]
+                  print(f'[{name}] fetching FCS key & decrypting {member} via /usr/bin/aea...', flush=True)
+                  kr = subprocess.run(['ipsw', 'fw', 'aea', '--key', str(dst)], capture_output=True, text=True)
+                  keys = [l.strip() for l in kr.stdout.splitlines() if l.strip().startswith('base64:')]
+                  if kr.returncode or len(keys) != 1:
+                      raise SystemExit(f'{name}: ipsw fw aea --key failed: {kr.stdout} {kr.stderr}')
+                  subprocess.run(['/usr/bin/aea', 'decrypt', '-i', str(dst), '-o', str(plain), '-key-value', keys[0]], check=True)
+                  dst.unlink()  # free disk space immediately
+                  dmg = plain
+              else:
+                  dmg = dst
+              got_sha = sha256_file(dmg)
+              print(f'[{name}] plain dmg sha256={got_sha} (expected={expected_plain_sha})', flush=True)
+              if got_sha != expected_plain_sha:
+                  raise SystemExit(f'{name}: plain dmg sha256 mismatch!')
+              dmgs[name] = dmg
+
+          # 1. Mount OS & SystemOS read-only to find all 7 text_fixups!
+          os_dev, os_mp, os_uuid = attach_ro(dmgs['OS'], mount=True)
+          sys_dev, sys_mp, sys_uuid = attach_ro(dmgs['SystemOS'], mount=True)
+          try:
+              print(f'Mounted OS at {os_mp} (UUID {os_uuid}), SystemOS at {sys_mp} (UUID {sys_uuid})', flush=True)
+              dsc_dir = pathlib.Path(sys_mp) / 'System/Library/dyld'
+              if not dsc_dir.is_dir():
+                  # fallback search
+                  cands = list(pathlib.Path(sys_mp).rglob('dyld_shared_cache_arm64e.03'))
+                  if not cands:
+                      cands = list(pathlib.Path(os_mp).rglob('dyld_shared_cache_arm64e.03'))
+                  dsc_dir = cands[0].parent
+              print('DSC dir:', dsc_dir, flush=True)
+              subprocess.run(
+                  [sys.executable, str(device / 'scripts/find-26c91-text-fixups.py'),
+                   '--os-mount', str(os_mp),
+                   '--dsc-dir', str(dsc_dir),
+                   '--output', str(out / 'text-fixups-26C91.json')],
+                  check=True,
+              )
+          finally:
+              subprocess.run(['hdiutil', 'detach', sys_dev, '-force'], check=False)
+              subprocess.run(['hdiutil', 'detach', os_dev, '-force'], check=False)
+
+          # 2. Extract raw whole-disk images for OS, SystemOS, App + record UUIDs & SHA-256s
+          for name, _, _ in MEMBERS:
+              dmg = dmgs[name]
+              info = plistlib.loads(subprocess.check_output(['hdiutil', 'imageinfo', '-plist', str(dmg)]))
+              total_bytes = info['Size Information']['Total Bytes']
+              dev, _, vol_uuid = attach_ro(dmg, mount=False)
+              raw_path = raw_dir / f'{name}.raw'
+              try:
+                  rdev = dev.replace('/dev/disk', '/dev/rdisk')
+                  h = hashlib.sha256()
+                  done = 0
+                  with open(rdev, 'rb', buffering=0) as src, open(raw_path, 'wb') as dst:
+                      while done < total_bytes:
+                          chunk = src.read(min(8 << 20, total_bytes - done))
+                          if not chunk:
+                              raise SystemExit(f'{name}: short read at {done}/{total_bytes}')
+                          h.update(chunk)
+                          dst.write(chunk)
+                          done += len(chunk)
+                  raw_sha = h.hexdigest()
+              finally:
+                  subprocess.run(['hdiutil', 'detach', dev, '-force'], check=False)
+              dmg.unlink()  # free space now that we have raw image
+              raw_info[name] = {
+                  'raw_path': str(raw_path),
+                  'size': total_bytes,
+                  'sha256': raw_sha,
+                  'volume_uuid': vol_uuid,
+              }
+              print(f'[{name}] raw={total_bytes} B sha256={raw_sha} uuid={vol_uuid}', flush=True)
+
+          # 3. Run UniXNU/scripts/make-root-policies.py -> policies/macos-27.3.1-26C91/{OS,SystemOS,App} + *.vroot
+          pol_tree = out / 'pol-tree'
+          pol_out = out / 'policies/macos-27.3.1-26C91'
+          pol_tree.mkdir(exist_ok=True)
+          cmd = [sys.executable, str(root / 'scripts/make-root-policies.py'),
+                 '--tree', str(pol_tree), '--output', str(pol_out)]
+          for name in ('OS', 'SystemOS', 'App'):
+              cmd += ['--window', f'{name}={raw_info[name]["raw_path"]}:{raw_info[name]["volume_uuid"]}']
+          subprocess.run(cmd, check=True)
+
+          # 4. Compute exact SHNGROOT v2 layout & build non-destructive sparse userdata image (0 .. ~17.50 GiB ONLY!)
+          MIB = 1 << 20
+          BLOCK = 4096
+          RAW_CHUNK, FILL_CHUNK = 0xCAC1, 0xCAC2
+          MAX_RAW = 4096
+          ZERO = bytes(BLOCK)
+          USERDATA_BYTES = (64007162 - 3094592 + 1) * 4096  # 249497890816 B
+
+          cursor = MIB
+          win_layout = []
+          for name in ('OS', 'SystemOS', 'App'):
+              sz = raw_info[name]['size']
+              win_layout.append((name, cursor, sz, pathlib.Path(raw_info[name]['raw_path']), bytes.fromhex(raw_info[name]['sha256'])))
+              cursor += (sz + MIB - 1) // MIB * MIB
+
+          obj_layout = []
+          for name in ('OS', 'SystemOS', 'App'):
+              vroot = pol_tree / f'build/verified-root-{name}/hashes.bin'
+              vdata = vroot.read_bytes()
+              vsha = hashlib.sha256(vdata).digest()
+              obj_layout.append((f'{name}.vroot', cursor, len(vdata), vroot, vsha))
+              cursor += (len(vdata) + MIB - 1) // MIB * MIB
+
+          image_bytes = cursor
+          print(f'SHNGROOT v2 total image_bytes = {image_bytes} ({image_bytes / 2**30:.3f} GiB) vs userdata = {USERDATA_BYTES}', flush=True)
+          assert image_bytes <= USERDATA_BYTES
+
+          header = bytearray(4096)
+          header[0:8] = b'SHNGROOT'
+          struct.pack_into('<IIQ', header, 8, 2, len(win_layout) + len(obj_layout), image_bytes)
+          rows = [((n, o, s, d), 512, 1) for n, o, s, _, d in win_layout] + \
+                 [((n, o, s, d), 4096, 3) for n, o, s, _, d in obj_layout]
+          for idx, ((n, o, s, d), blk, flg) in enumerate(rows):
+              struct.pack_into('<32sQQII32s40s', header, 24 + 128 * idx, n.encode(), o, s, blk, flg, d, bytes(40))
+          header[4064:4096] = hashlib.sha256(bytes(header[:4064])).digest()
+          manifest_sha = hashlib.sha256(bytes(header)).hexdigest()
+
+          userdata_report = {
+              'image_bytes': image_bytes,
+              'manifest_sha256': manifest_sha,
+              'userdata_bytes': USERDATA_BYTES,
+              'windows': [{'name': n, 'offset': o, 'size': s, 'sha256': d.hex()} for n, o, s, _, d in win_layout],
+              'objects': [{'name': n, 'offset': o, 'size': s, 'sha256': d.hex()} for n, o, s, _, d in obj_layout],
+          }
+          (out / 'userdata-root-26C91.json').write_text(json.dumps(userdata_report, indent=2) + '\n')
+
+          # Merge everything into 26c91-summary.json
+          kc_sum = json.loads((out / 'kc-summary.json').read_text())
+          tf_sum = json.loads((out / 'text-fixups-26C91.json').read_text())
+          summary = {
+              **kc_sum,
+              'root': {
+                  f'{n.lower()}_volume_uuid': raw_info[n]['volume_uuid'] for n in ('OS', 'SystemOS', 'App')
+              } | {
+                  f'{n.lower()}_image_sha256': raw_info[n]['sha256'] for n in ('OS', 'SystemOS', 'App')
+              } | {
+                  f'{n.lower()}_image_bytes': raw_info[n]['size'] for n in ('OS', 'SystemOS', 'App')
+              },
+              'text_fixups': tf_sum['text_fixups'],
+              'text_fixups_named': tf_sum['named'],
+              'userdata': userdata_report,
+          }
+          (out / '26c91-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print('\n=== 26C91 SUMMARY READY ===', flush=True)
+          print(json.dumps(summary, indent=2), flush=True)
+
+          # 5. Stream non-destructive sparse image (ONLY 0 .. image_bytes; Data at ~22.9..231.4 GiB untouched!)
+          if os.environ.get('BUILD_USERDATA') == 'true':
+              sparse_path = out / 'userdata-root-26C91.sparse.img'
+              total_blocks = image_bytes // BLOCK
+              chunks = 0
+              blocks = 0
+              raw_buf = bytearray()
+              raw_blks = 0
+              zero_run = 0
+
+              with open(sparse_path, 'wb') as sf:
+                  sf.write(bytes(28))
+
+                  def flush_raw():
+                      nonlocal chunks, raw_buf, raw_blks
+                      if raw_blks:
+                          sf.write(struct.pack('<HHII', RAW_CHUNK, 0, raw_blks, 12 + len(raw_buf)))
+                          sf.write(raw_buf)
+                          chunks += 1
+                          raw_buf = bytearray()
+                          raw_blks = 0
+
+                  def flush_zero():
+                      nonlocal chunks, zero_run
+                      if zero_run:
+                          sf.write(struct.pack('<HHII', FILL_CHUNK, 0, zero_run, 16) + bytes(4))
+                          chunks += 1
+                          zero_run = 0
+
+                  def feed(buf):
+                      nonlocal blocks, raw_blks, zero_run
+                      assert len(buf) % BLOCK == 0
+                      for at in range(0, len(buf), BLOCK):
+                          blk = buf[at:at + BLOCK]
+                          if blk == ZERO:
+                              flush_raw()
+                              zero_run += 1
+                          else:
+                              flush_zero()
+                              raw_buf.extend(blk)
+                              raw_blks += 1
+                              if raw_blks == MAX_RAW:
+                                  flush_raw()
+                      blocks += len(buf) // BLOCK
+
+                  def feed_zeros(n_blks):
+                      nonlocal blocks, zero_run
+                      if n_blks:
+                          flush_raw()
+                          zero_run += n_blks
+                          blocks += n_blks
+
+                  # Block 0 = SHNGROOT v2 header, blocks 1..255 = zero padding to 1 MiB
+                  feed(bytes(header))
+                  feed_zeros(MIB // BLOCK - 1)
+
+                  for name, offset, size, rpath, _ in win_layout:
+                      assert blocks * BLOCK == offset
+                      with open(rpath, 'rb') as rf_in:
+                          while True:
+                              chunk = rf_in.read(8 << 20)
+                              if not chunk:
+                                  break
+                              if len(chunk) % BLOCK:
+                                  chunk += bytes(BLOCK - len(chunk) % BLOCK)
+                              feed(chunk)
+                      rpath.unlink()  # free space immediately
+                      written = (size + BLOCK - 1) // BLOCK * BLOCK
+                      aligned = (size + MIB - 1) // MIB * MIB
+                      feed_zeros((aligned - written) // BLOCK)
+
+                  for name, offset, size, vpath, _ in obj_layout:
+                      assert blocks * BLOCK == offset
+                      vdata = vpath.read_bytes()
+                      aligned = (size + MIB - 1) // MIB * MIB
+                      feed(vdata + bytes(aligned - size))
+
+                  flush_raw()
+                  flush_zero()
+                  assert blocks == total_blocks, (blocks, total_blocks)
+                  sf.seek(0)
+                  sf.write(struct.pack('<IHHHHIIII', 0xED26FF3A, 1, 0, 28, 12, BLOCK, total_blocks, chunks, 0))
+
+              sp_sz = sparse_path.stat().st_size
+              sp_sha = sha256_file(sparse_path)
+              print(f'Built non-destructive sparse image: {sp_sz} B ({sp_sz/2**30:.2f} GiB), sha256={sp_sha}', flush=True)
+              (out / 'sparse-info.json').write_text(json.dumps({
+                  'file': sparse_path.name,
+                  'bytes': sp_sz,
+                  'sha256': sp_sha,
+                  'total_blocks': total_blocks,
+                  'coverage_bytes': image_bytes,
+                  'note': 'Covers ONLY 0..image_bytes (~17.50 GiB); leaves 210 GiB Data at ~22.9..231.4 GiB untouched.'
+              }, indent=2) + '\n')
+          PY
+
+      - name: upload 26c91 metadata artifact (8 ABIs + 3 policies + 7 fixups + summary)
+        uses: actions/upload-artifact@v4
+        with:
+          name: 26c91-metadata
+          retention-days: 3
+          path: |
+            work26c91/abi/*.json
+            work26c91/policies/macos-27.3.1-26C91/**
+            work26c91/26c91-summary.json
+            work26c91/userdata-root-26C91.json
+            work26c91/text-fixups-26C91.json
+            work26c91/sparse-info.json
+
+      - name: compress and split non-destructive userdata sparse image
+        if: inputs.build_userdata == true
+        run: |
+          cd work26c91
+          zstd -3 -T0 --rm userdata-root-26C91.sparse.img -o userdata-root-26C91.sparse.img.zst
+          ls -lh userdata-root-26C91.sparse.img.zst
+          shasum -a 256 userdata-root-26C91.sparse.img.zst > userdata-root-26C91.sparse.img.zst.sha256
+          python3 - <<'PY'
+          import hashlib, pathlib
+          src = pathlib.Path('userdata-root-26C91.sparse.img.zst')
+          parts = pathlib.Path('parts')
+          parts.mkdir(exist_ok=True)
+          part_size = 3800 * 1024 * 1024
+          sums = []
+          with src.open('rb') as f:
+              idx = 0
+              while True:
+                  out = parts / f'userdata-26C91.sparse.img.zst.part{idx:02d}'
+                  h = hashlib.sha256()
+                  rem = part_size
+                  wrote = 0
+                  with out.open('wb') as o:
+                      while rem > 0:
+                          chunk = f.read(min(8 << 20, rem))
+                          if not chunk:
+                              break
+                          o.write(chunk)
+                          h.update(chunk)
+                          wrote += len(chunk)
+                          rem -= len(chunk)
+                  if wrote == 0:
+                      out.unlink(missing_ok=True)
+                      break
+                  sums.append(f'{h.hexdigest()}  {out.name}\n')
+                  print(f'wrote {out.name}: {wrote} B sha256={h.hexdigest()}', flush=True)
+                  idx += 1
+          (parts / 'SHA256SUMS.txt').write_text(''.join(sums))
+          src.unlink()
+          PY
+          ls -lh parts/
+          cat parts/SHA256SUMS.txt
+
+      - name: upload userdata part 00
+        if: inputs.build_userdata == true && hashFiles('work26c91/parts/userdata-26C91.sparse.img.zst.part00') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 26c91-userdata-part00
+          retention-days: 1
+          path: |
+            work26c91/parts/userdata-26C91.sparse.img.zst.part00
+            work26c91/parts/SHA256SUMS.txt
+            work26c91/userdata-root-26C91.sparse.img.zst.sha256
+
+      - name: upload userdata part 01
+        if: inputs.build_userdata == true && hashFiles('work26c91/parts/userdata-26C91.sparse.img.zst.part01') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 26c91-userdata-part01
+          retention-days: 1
+          path: work26c91/parts/userdata-26C91.sparse.img.zst.part01
+
+      - name: upload userdata part 02
+        if: inputs.build_userdata == true && hashFiles('work26c91/parts/userdata-26C91.sparse.img.zst.part02') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 26c91-userdata-part02
+          retention-days: 1
+          path: work26c91/parts/userdata-26C91.sparse.img.zst.part02
+
+      - name: upload userdata part 03
+        if: inputs.build_userdata == true && hashFiles('work26c91/parts/userdata-26C91.sparse.img.zst.part03') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 26c91-userdata-part03
+          retention-days: 1
+          path: work26c91/parts/userdata-26C91.sparse.img.zst.part03
+
+      - name: upload userdata part 04
+        if: inputs.build_userdata == true && hashFiles('work26c91/parts/userdata-26C91.sparse.img.zst.part04') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: 26c91-userdata-part04
+          retention-days: 1
+          path: work26c91/parts/userdata-26C91.sparse.img.zst.part04
