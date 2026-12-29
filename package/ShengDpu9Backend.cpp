@@ -272,7 +272,6 @@ constexpr uint32_t kIntfDispVStartF0    = 0x01cu;
 constexpr uint32_t kIntfDispVEndF0      = 0x024u;
 constexpr uint32_t kIntfDispHctl        = 0x03cu;
 constexpr uint32_t kIntfDataHctl        = 0x064u;
-constexpr uint32_t kIntfFrameCount      = 0x0acu;
 constexpr uint32_t kIntfLineCount       = 0x0b0u;
 constexpr uint32_t kIntfProgFetchStart  = 0x170u;
 constexpr uint32_t kIntfAvrControl      = 0x270u;
