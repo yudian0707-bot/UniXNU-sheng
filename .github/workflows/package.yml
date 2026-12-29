@@ -485,7 +485,7 @@ jobs:
                   raise SystemExit(f'{path}: no SHA-256/SHA-1 CodeDirectory found')
               return best
 
-          def add_kernel_arg(text, arg):
+          def add_kernel_arg(text, arg, skip_install=False):
               key = arg.split('=', 1)[0]
               blocks = re.split(r'(?m)(?=^\[\[entry\]\]\s*$)', text)
               changed = 0
@@ -494,6 +494,8 @@ jobs:
                       continue
                   entry = tomllib.loads(block)['entry'][0]
                   if entry.get('type') != 'xnu':
+                      continue
+                  if skip_install and 'data-reset=' in entry.get('args', ''):
                       continue
                   values = [v for v in entry.get('args', '').split() if v.split('=', 1)[0] != key]
                   values.append(arg)
@@ -586,7 +588,9 @@ jobs:
               toml_path = files_dir / 'EFI/UniXNU/unixnu.toml'
               if not toml_path.is_file():
                   raise SystemExit(f'Missing {toml_path}')
-              toml_path.write_text(add_kernel_arg(toml_path.read_text(), 'gpu-turnip=1'))
+              toml_text = add_kernel_arg(toml_path.read_text(), 'gpu-turnip=1')
+              toml_text = add_kernel_arg(toml_text, 'enable-jobs=com.openssh.sshd', skip_install=True)
+              toml_path.write_text(toml_text)
 
               payload_turnip = t / 'payload-turnip.img'
               sectors = payload_size // 512

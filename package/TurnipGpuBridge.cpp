@@ -29,6 +29,7 @@
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
+extern volatile uint32_t native_adreno_cp_aperture[4];
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void turnip_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_TurnipAccelerator.cpp");
 IOService *turnip_accelerator_allocate(void);
@@ -48,6 +49,11 @@ constexpr uint32_t kRegRbbmIntClearCmd = 0x00037u;
 constexpr uint32_t kRegRbbmInt0Mask = 0x00038u;
 constexpr uint32_t kRegCpSqeCntl = 0x00808u;
 constexpr uint32_t kRegCpHwFault = 0x00821u;
+constexpr uint32_t kRegCpIntStatus = 0x00823u;
+constexpr uint32_t kRegCpProtectStatus = 0x00824u;
+constexpr uint32_t kRegCpIb1Base = 0x00928u;
+constexpr uint32_t kRegCpIb1Rem = 0x0092au;
+constexpr uint32_t kRegCpBvRbRptr = 0x00a66u;
 constexpr uint32_t kRegCpBvRbRptrAddr = 0x00a98u;
 constexpr uint32_t kIrqMask = 0x33d283c2u;
 constexpr uint32_t kFaultIrqMask =
@@ -105,6 +111,11 @@ volatile uint32_t gFaultCount = 0u;
 volatile uint32_t gLastFaultStatus = 0u;
 volatile uint32_t gLastFaultFsr = 0u;
 volatile uint64_t gLastFaultFar = 0u;
+volatile uint32_t gBootZapOk = 0u;
+volatile uint32_t gBootBeginStatus = 0u;
+volatile uint32_t gBootNopOk = 0u;
+volatile uint32_t gBootIrqBefore = 0u;
+volatile uint32_t gBootIrqAfter = 0u;
 
 void (*volatile gDisplayWakeCb)(void *) = nullptr;
 void *volatile gDisplayWakeCtx = nullptr;
@@ -229,8 +240,10 @@ void turnipFaultWork(thread_call_param_t, thread_call_param_t)
     const uint64_t far = __atomic_load_n(&gLastFaultFar, __ATOMIC_RELAXED);
     const uint32_t rbbm = gOps.gpuRd(kRegRbbmStatus);
     const uint32_t hwFault = gOps.gpuRd(kRegCpHwFault);
-    IOLog("TurnipGpu: fault #%u int=%x rbbm=%x cp_fault=%x fsr=%x far=%llx\n",
-          cnt, st, rbbm, hwFault, fsr, static_cast<unsigned long long>(far));
+    const uint32_t cpInt = gOps.gpuRd(kRegCpIntStatus);
+    const uint32_t cpProt = gOps.gpuRd(kRegCpProtectStatus);
+    IOLog("TurnipGpu: fault #%u int=%x rbbm=%x cp_fault=%x cpi=%x prot=%x fsr=%x far=%llx\n",
+          cnt, st, rbbm, hwFault, cpInt, cpProt, fsr, static_cast<unsigned long long>(far));
     if (fsr & 0x7ffu) {
         gTurnipDevice.faulted(far);
         // Clear latched fault bits in CB0 FSR (write-1-to-clear).
@@ -520,6 +533,7 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
         if (status || !waitDesktopFence(fence, 200u)) {
             ops->setRow(2, "T zap sec fail");
         } else {
+            __atomic_store_n(&gBootZapOk, 1u, __ATOMIC_RELEASE);
             ops->setRow(2, "T Z ok");
         }
     } else {
@@ -528,6 +542,7 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
 
     // 12. Install Desktop's KMD postamble and preemption record pointers.
     status = gTurnipRings[GpuRings::Desktop].begin();
+    __atomic_store_n(&gBootBeginStatus, uint32_t(status), __ATOMIC_RELEASE);
     if (status) {
         snprintf(row, sizeof(row), "T begin %x", unsigned(status));
         ops->setRow(7, row);
@@ -548,10 +563,13 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     IOSleep(20);
     const uint32_t beforeIrq = __atomic_load_n(&gTurnipIrqCount, __ATOMIC_RELAXED);
     const uint32_t nopWord = a740Pm4Type7(A740_PM4_CP_NOP, 0u);
-    if (!gTurnipRings[GpuRings::Desktop].submit(&nopWord, 1u, &fence)) (void)waitDesktopFence(fence, 200u);
+    const bool nopOk = !gTurnipRings[GpuRings::Desktop].submit(&nopWord, 1u, &fence) && waitDesktopFence(fence, 200u);
+    __atomic_store_n(&gBootNopOk, nopOk ? 1u : 0u, __ATOMIC_RELEASE);
     IOSleep(20);
     const uint32_t afterIrq = __atomic_load_n(&gTurnipIrqCount, __ATOMIC_RELAXED);
-    snprintf(row, sizeof(row), "T I a%x n%u/%u", unsigned(irqSt), beforeIrq, afterIrq);
+    __atomic_store_n(&gBootIrqBefore, beforeIrq, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBootIrqAfter, afterIrq, __ATOMIC_RELEASE);
+    snprintf(row, sizeof(row), "T I a%x n%u/%u%c", unsigned(irqSt), beforeIrq, afterIrq, nopOk ? '+' : '-');
     ops->setRow(3, row);
 
     // 14. Register TurnipAccelerator and start GpuDevice before registerService().
@@ -696,11 +714,56 @@ void sheng_turnip_gpu_register_display_wake(void (*cb)(void *), void *ctx)
 
 size_t sheng_turnip_gpu_describe(char *out, size_t size)
 {
-    if (!out || !size || __atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) return 0u;
-    const size_t n = gTurnipDevice.describe(out, size);
-    const size_t len = n < size ? n : size - 1u;
-    out[len] = '\0';
-    return len;
+    if (!out || !size) return 0u;
+    const uint32_t active = __atomic_load_n(&gTurnipActive, __ATOMIC_ACQUIRE);
+    const uint32_t ready = __atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE);
+    if (!active && !ready) return 0u;
+    size_t used = 0u;
+    auto add = [&](const char *fmt, auto... args) {
+        if (used + 1u >= size) return;
+        const int n = snprintf(out + used, size - used, fmt, args...);
+        if (n > 0) used += size_t(n) < size - used ? size_t(n) : size - used - 1u;
+    };
+    uint32_t curFsr = 0u, curFsynr = 0u;
+    uint64_t curFar = 0u;
+    (void)readSmmuFault(&curFsr, &curFar, &curFsynr);
+    add("hw: ready=%u active=%u irq_att=%u irqs=%u submits=%u faults=%u last_int=%#x fsr=%#x(now=%#x) far=%#llx ap=%#x/%#x\n",
+        ready, active,
+        __atomic_load_n(&gTurnipIrqAttached, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTurnipIrqCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gTurnipSubmits, __ATOMIC_RELAXED),
+        __atomic_load_n(&gFaultCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gLastFaultStatus, __ATOMIC_RELAXED),
+        __atomic_load_n(&gLastFaultFsr, __ATOMIC_RELAXED), curFsr,
+        static_cast<unsigned long long>(__atomic_load_n(&gLastFaultFar, __ATOMIC_RELAXED)),
+        native_adreno_cp_aperture[0], native_adreno_cp_aperture[1]);
+    if (gOps.gpuRd) {
+        add("regs: rbbm=%#x int0=%#x cphw=%#x cpi=%#x prot=%#x rptr=%#x wptr=%#x bvr=%#x ib1=%#x/%u swcntl=%#x\n",
+            gOps.gpuRd(kRegRbbmStatus), gOps.gpuRd(kRegRbbmInt0Status),
+            gOps.gpuRd(kRegCpHwFault), gOps.gpuRd(kRegCpIntStatus), gOps.gpuRd(kRegCpProtectStatus),
+            gOps.gpuRd(A740_CP_RB_RPTR), gOps.gpuRd(A740_CP_RB_WPTR), gOps.gpuRd(kRegCpBvRbRptr),
+            gOps.gpuRd(kRegCpIb1Base), gOps.gpuRd(kRegCpIb1Rem), gOps.gpuRd(A740_CP_CONTEXT_SWITCH_CNTL));
+    }
+    add("rings: cur=%u sw=%u fail=%u nudges=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
+        gTurnipRings.current(), gTurnipRings.switching() ? 1u : 0u, gTurnipRings.failed() ? 1u : 0u,
+        gTurnipRings.nudgeCount(), gTurnipRings.submitted(), gTurnipRings.retired(),
+        gTurnipRings.ringAt(0).lastSubmitted(), gTurnipRings.ringAt(0).completed(),
+        gTurnipRings.ringAt(0).writeIndex(), gTurnipRings.ringAt(0).given(), gTurnipRings.ringAt(0).rptrShadow(),
+        gTurnipRings.ringAt(1).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(1).completed() & 0x3fffffffu,
+        gTurnipRings.ringAt(2).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(2).completed() & 0x3fffffffu,
+        gTurnipRings.ringAt(3).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(3).completed() & 0x3fffffffu);
+    add("boot: zap=%u begin=%#x nop=%u irq=%u->%u\n",
+        __atomic_load_n(&gBootZapOk, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootBeginStatus, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootNopOk, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootIrqBefore, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootIrqAfter, __ATOMIC_RELAXED));
+    if (ready && used + 1u < size) {
+        const size_t n = gTurnipDevice.describe(out + used, size - used);
+        used += n < size - used ? n : size - used - 1u;
+    }
+    out[used] = '\0';
+    return used;
 }
 
 } // extern "C"

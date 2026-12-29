@@ -2581,6 +2581,7 @@ void gpuStart() {
 #ifdef SHENG_TURNIP_GPU
     if (bootArg("gpu-turnip", 0) == 1) {
         if (!gSmmuMap) {setRow(6, "T nosmmu"); return;}
+        openCpAperture();
         const ShengTurnipBoardOps ops{
             reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
             kSmmuWindow,
@@ -3484,7 +3485,8 @@ void gmuPrerequisites(const gpb_result &r) {
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) {
                 gVoteInputs.enable_acd = bootArg(kArgGpuAcd, 0) != 0 ? 1u : 0u;
-                const bool ifpcWanted = bootArg(kArgGpuIfpc, 0) != 0;
+                const bool turnipWanted = bootArg("gpu-turnip", 0) == 1;
+                const bool ifpcWanted = !turnipWanted && (bootArg(kArgGpuIfpc, 0) != 0);
                 ifpcSetFlag(kIfpcFlagWanted, ifpcWanted);
                 gVoteInputs.enable_ifpc = ifpcWanted ? 1u : 0u;
                 native_gpu_ifpc[0] = ifpcWanted ? 1u : 0u;
