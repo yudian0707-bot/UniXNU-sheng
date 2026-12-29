@@ -13,6 +13,7 @@
 #include "NativeAdrenoPwrup.h"
 #include "GpuIfpc.h"
 
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -44,6 +45,9 @@ namespace {
 // NOTE: A740_CP_RB_RPTR_ADDR_BV in A740Regs.h is 0x0808 which is actually CP_SQE_CNTL on A740!
 // The real CP_BV_RB_RPTR_ADDR on A740 is 0x00a98.
 constexpr uint32_t kRegRbbmStatus = 0x00210u;
+constexpr uint32_t kRegRbbmStatus1 = 0x00211u;
+constexpr uint32_t kRegRbbmStatus2 = 0x00212u;
+constexpr uint32_t kRegRbbmStatus3 = 0x00213u;
 constexpr uint32_t kRegRbbmInt0Status = 0x00201u;
 constexpr uint32_t kRegRbbmIntClearCmd = 0x00037u;
 constexpr uint32_t kRegRbbmInt0Mask = 0x00038u;
@@ -51,9 +55,22 @@ constexpr uint32_t kRegCpSqeCntl = 0x00808u;
 constexpr uint32_t kRegCpHwFault = 0x00821u;
 constexpr uint32_t kRegCpIntStatus = 0x00823u;
 constexpr uint32_t kRegCpProtectStatus = 0x00824u;
+constexpr uint32_t kRegCpSqeStatAddr = 0x00908u;
+constexpr uint32_t kRegCpSqeStatData = 0x00909u;
 constexpr uint32_t kRegCpIb1Base = 0x00928u;
 constexpr uint32_t kRegCpIb1Rem = 0x0092au;
+constexpr uint32_t kRegCpIb2Base = 0x0092bu;
+constexpr uint32_t kRegCpIb2Rem = 0x0092du;
+constexpr uint32_t kRegCpRoqAvailIb1 = 0x00949u;
+constexpr uint32_t kRegCpRoqAvailIb2 = 0x0094au;
+constexpr uint32_t kRegCpBvHwFault = 0x00a61u;
 constexpr uint32_t kRegCpBvRbRptr = 0x00a66u;
+constexpr uint32_t kRegCpBvIb1Base = 0x00a6du;
+constexpr uint32_t kRegCpBvIb1Rem = 0x00a70u;
+constexpr uint32_t kRegCpBvIb2Base = 0x00a71u;
+constexpr uint32_t kRegCpBvIb2Rem = 0x00a74u;
+constexpr uint32_t kRegCpBvRoqAvailIb1 = 0x00a90u;
+constexpr uint32_t kRegCpBvRoqAvailIb2 = 0x00a91u;
 constexpr uint32_t kRegCpBvRbRptrAddr = 0x00a98u;
 constexpr uint32_t kIrqMask = 0x33d283c2u;
 constexpr uint32_t kFaultIrqMask =
@@ -116,6 +133,46 @@ volatile uint32_t gBootBeginStatus = 0u;
 volatile uint32_t gBootNopOk = 0u;
 volatile uint32_t gBootIrqBefore = 0u;
 volatile uint32_t gBootIrqAfter = 0u;
+volatile uint32_t gBootFramedOk = 0u;
+volatile uint32_t gBootFramedVal = 0u;
+volatile uint32_t gBootFramedBv = 0u;
+volatile uint32_t gBootFramedRptr = 0u;
+volatile uint32_t gBootFramedBvr = 0u;
+unsigned gSpaceBits = 0u;
+
+bool readPhysBytes(uint64_t phys, void *dst, size_t bytes)
+{
+    if (!phys || !dst || !bytes || bytes > 4096u) return false;
+    const uint64_t page = phys & ~0xfffULL;
+    const size_t off = size_t(phys & 0xfffULL);
+    if (off + bytes > 4096u) return false;
+    IODeviceMemory *mem = IODeviceMemory::withRange(page, 4096u);
+    if (!mem) return false;
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapReadOnly);
+    mem->release();
+    if (!map) return false;
+    const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(map->getVirtualAddress()) + off;
+    uint8_t *out = static_cast<uint8_t *>(dst);
+    for (size_t i = 0; i < bytes; ++i) out[i] = src[i];
+    map->release();
+    return true;
+}
+
+bool translateIova(uint64_t iova, uint64_t *physOut)
+{
+    if (!gSmmuRoot || !physOut || gSpaceBits != 39u) return false;
+    uint64_t tablePa = gSmmuRoot & 0x0000fffffffff000ULL;
+    const unsigned shifts[3] = {30u, 21u, 12u};
+    for (unsigned lvl = 0; lvl < 3u; ++lvl) {
+        const uint64_t idx = (iova >> shifts[lvl]) & 0x1ffULL;
+        uint64_t pte = 0u;
+        if (!readPhysBytes(tablePa + idx * 8u, &pte, sizeof(pte))) return false;
+        if ((pte & 3u) != 3u) return false;
+        tablePa = pte & 0x0000fffffffff000ULL;
+    }
+    *physOut = tablePa | (iova & 0xfffULL);
+    return true;
+}
 
 void (*volatile gDisplayWakeCb)(void *) = nullptr;
 void *volatile gDisplayWakeCtx = nullptr;
@@ -244,11 +301,15 @@ void turnipFaultWork(thread_call_param_t, thread_call_param_t)
     const uint32_t cpProt = gOps.gpuRd(kRegCpProtectStatus);
     IOLog("TurnipGpu: fault #%u int=%x rbbm=%x cp_fault=%x cpi=%x prot=%x fsr=%x far=%llx\n",
           cnt, st, rbbm, hwFault, cpInt, cpProt, fsr, static_cast<unsigned long long>(far));
-    if (fsr & 0x7ffu) {
+    const uint32_t faultBits = fsr & ~0x600u;
+    if (faultBits) {
         gTurnipDevice.faulted(far);
-        // Clear latched fault bits in CB0 FSR (write-1-to-clear).
+        // Clear latched fault bits in CB0 FSR (write-1-to-clear); terminate if stalled (SS bit 30).
         if (gContextOffset && gSmmuIo.write32) {
-            (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x58u, fsr);
+            if (faultBits & (1u << 30)) {
+                (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x08u, 1u);
+            }
+            (void)gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x58u, faultBits);
             (void)gSmmuIo.barrier(gSmmuIo.cookie);
         }
     }
@@ -351,6 +412,7 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     }
     gOasBits = oas;
     const unsigned spaceBits = ias > 39u ? 39u : ias;
+    gSpaceBits = spaceBits;
     const uint64_t spaceBytes = UINT64_C(1) << spaceBits;
 
     // 2. Prepare GpuSpace (512 GiB on SM8550 -> fits GpuDevice::RenderAddresses = 64 GiB).
@@ -365,7 +427,7 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     // 3. Program SMMU Bank 0 (ASID 2) and attach SIDs 0/1 -> slots 0/1.
     const ArmSmmu4KConfig lowerCfg{spaceBits, oas, gSmmuRoot, size_t(spaceBytes / GpuPageSize)};
     const ArmSmmu4KResult lowerRes{gSmmuRoot, 0xff44ULL, 1u, 0u, 4u - (spaceBits - 12u + 8u) / 9u, 0u};
-    const ArmSmmu4KContextConfig ctxCfg{&lowerCfg, nullptr, &lowerRes, nullptr, 0u, id2, kGpuAsid, 1u, 0u, 0u, 0u};
+    const ArmSmmu4KContextConfig ctxCfg{&lowerCfg, nullptr, &lowerRes, nullptr, 0u, id2, kGpuAsid, 1u, 0u, 1u, 0u};
     ArmSmmu4KProgramResult progRes{};
     const ArmSmmu4KStatus pSt = ArmSmmu4KProgramDisabledContext(&gSmmuIo, kGpuBank, &ctxCfg, 1000u, &progRes);
     if (pSt != ArmSmmu4KSuccess) {
@@ -572,6 +634,30 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     snprintf(row, sizeof(row), "T I a%x n%u/%u%c", unsigned(irqSt), beforeIrq, afterIrq, nopOk ? '+' : '-');
     ops->setRow(3, row);
 
+    // 13b. Framed 1-IB self-test (exercises emitPrologue(reset=true) + CP_INDIRECT_BUFFER + emitFramedFence BV/BR sync).
+    {
+        volatile uint32_t *ibWords = scratch + (0x100u / 4u);
+        scratch[2] = 0u;
+        ibWords[0] = a740Pm4Type7(0x3du, 3u);
+        ibWords[1] = uint32_t(kScratchIova + 8u);
+        ibWords[2] = uint32_t((kScratchIova + 8u) >> 32);
+        ibWords[3] = 0xa740f00du;
+        __asm__ volatile("dsb sy" ::: "memory");
+        const GpuIb testIb{kScratchIova + 0x100u, 4u, 0u};
+        uint32_t framedFence = 0u;
+        const IOReturn fSt = gTurnipRings.submit(GpuRings::Desktop, 0x7fffffffu, &testIb, 1u, &framedFence);
+        const bool fOk = !fSt && waitDesktopFence(framedFence, 200u) && scratch[2] == 0xa740f00du;
+        const volatile uint32_t *m0 = static_cast<const volatile uint32_t *>(gMemptrsMem[0].mapping());
+        __atomic_store_n(&gBootFramedOk, fOk ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBootFramedVal, scratch[2], __ATOMIC_RELEASE);
+        __atomic_store_n(&gBootFramedBv, m0 ? m0[3] : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBootFramedRptr, ops->gpuRd(A740_CP_RB_RPTR), __ATOMIC_RELEASE);
+        __atomic_store_n(&gBootFramedBvr, ops->gpuRd(kRegCpBvRbRptr), __ATOMIC_RELEASE);
+        IOLog("TurnipGpu: framed self-test ok=%u val=%#x bv=%u rptr=%#x bvr=%#x\n",
+              fOk ? 1u : 0u, scratch[2], m0 ? m0[3] : 0u,
+              ops->gpuRd(A740_CP_RB_RPTR), ops->gpuRd(kRegCpBvRbRptr));
+    }
+
     // 14. Register TurnipAccelerator and start GpuDevice before registerService().
     if (OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily")) {
         ops->setRow(6, "T nokext");
@@ -737,12 +823,41 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         __atomic_load_n(&gLastFaultFsr, __ATOMIC_RELAXED), curFsr,
         static_cast<unsigned long long>(__atomic_load_n(&gLastFaultFar, __ATOMIC_RELAXED)),
         native_adreno_cp_aperture[0], native_adreno_cp_aperture[1]);
+    uint64_t ib1Addr = 0u, ib2Addr = 0u;
+    uint32_t curRptr = 0u;
     if (gOps.gpuRd) {
-        add("regs: rbbm=%#x int0=%#x cphw=%#x cpi=%#x prot=%#x rptr=%#x wptr=%#x bvr=%#x ib1=%#x/%u swcntl=%#x\n",
-            gOps.gpuRd(kRegRbbmStatus), gOps.gpuRd(kRegRbbmInt0Status),
-            gOps.gpuRd(kRegCpHwFault), gOps.gpuRd(kRegCpIntStatus), gOps.gpuRd(kRegCpProtectStatus),
-            gOps.gpuRd(A740_CP_RB_RPTR), gOps.gpuRd(A740_CP_RB_WPTR), gOps.gpuRd(kRegCpBvRbRptr),
-            gOps.gpuRd(kRegCpIb1Base), gOps.gpuRd(kRegCpIb1Rem), gOps.gpuRd(A740_CP_CONTEXT_SWITCH_CNTL));
+        curRptr = gOps.gpuRd(A740_CP_RB_RPTR);
+        const uint32_t ib1Lo = gOps.gpuRd(kRegCpIb1Base);
+        const uint32_t ib1Hi = gOps.gpuRd(kRegCpIb1Base + 1u);
+        const uint32_t ib2Lo = gOps.gpuRd(kRegCpIb2Base);
+        const uint32_t ib2Hi = gOps.gpuRd(kRegCpIb2Base + 1u);
+        ib1Addr = (uint64_t(ib1Hi) << 32) | ib1Lo;
+        ib2Addr = (uint64_t(ib2Hi) << 32) | ib2Lo;
+        const uint64_t bvIb1 = (uint64_t(gOps.gpuRd(kRegCpBvIb1Base + 1u)) << 32) | gOps.gpuRd(kRegCpBvIb1Base);
+        const uint64_t bvIb2 = (uint64_t(gOps.gpuRd(kRegCpBvIb2Base + 1u)) << 32) | gOps.gpuRd(kRegCpBvIb2Base);
+        uint32_t sqePc = 0u;
+        if (gOps.gpuWr) {
+            gOps.gpuWr(kRegCpSqeStatAddr, 0u);
+            sqePc = gOps.gpuRd(kRegCpSqeStatData);
+        }
+        const volatile uint32_t *m0 = static_cast<const volatile uint32_t *>(gMemptrsMem[0].mapping());
+        add("regs: rbbm=%#x/%#x/%#x/%#x int0=%#x cphw=%#x cpi=%#x prot=%#x scr2=%#x swcntl=%#x sqepc=%#x\n",
+            gOps.gpuRd(kRegRbbmStatus), gOps.gpuRd(kRegRbbmStatus1),
+            gOps.gpuRd(kRegRbbmStatus2), gOps.gpuRd(kRegRbbmStatus3),
+            gOps.gpuRd(kRegRbbmInt0Status), gOps.gpuRd(kRegCpHwFault),
+            gOps.gpuRd(kRegCpIntStatus), gOps.gpuRd(kRegCpProtectStatus),
+            gOps.gpuRd(A740_CP_SCRATCH_REG2), gOps.gpuRd(A740_CP_CONTEXT_SWITCH_CNTL), sqePc);
+        add("br: rptr=%#x wptr=%#x ib1=%#llx/%u ib2=%#llx/%u roq=%#x/%#x m0=(%u,%u,%u,%u)\n",
+            curRptr, gOps.gpuRd(A740_CP_RB_WPTR),
+            static_cast<unsigned long long>(ib1Addr), gOps.gpuRd(kRegCpIb1Rem),
+            static_cast<unsigned long long>(ib2Addr), gOps.gpuRd(kRegCpIb2Rem),
+            gOps.gpuRd(kRegCpRoqAvailIb1), gOps.gpuRd(kRegCpRoqAvailIb2),
+            m0 ? m0[0] : 0u, m0 ? m0[1] : 0u, m0 ? m0[2] : 0u, m0 ? m0[3] : 0u);
+        add("bv: bvr=%#x hwf=%#x ib1=%#llx/%u ib2=%#llx/%u roq=%#x/%#x\n",
+            gOps.gpuRd(kRegCpBvRbRptr), gOps.gpuRd(kRegCpBvHwFault),
+            static_cast<unsigned long long>(bvIb1), gOps.gpuRd(kRegCpBvIb1Rem),
+            static_cast<unsigned long long>(bvIb2), gOps.gpuRd(kRegCpBvIb2Rem),
+            gOps.gpuRd(kRegCpBvRoqAvailIb1), gOps.gpuRd(kRegCpBvRoqAvailIb2));
     }
     add("rings: cur=%u sw=%u fail=%u nudges=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
         gTurnipRings.current(), gTurnipRings.switching() ? 1u : 0u, gTurnipRings.failed() ? 1u : 0u,
@@ -752,12 +867,50 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         gTurnipRings.ringAt(1).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(1).completed() & 0x3fffffffu,
         gTurnipRings.ringAt(2).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(2).completed() & 0x3fffffffu,
         gTurnipRings.ringAt(3).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(3).completed() & 0x3fffffffu);
-    add("boot: zap=%u begin=%#x nop=%u irq=%u->%u\n",
+    add("boot: zap=%u begin=%#x nop=%u irq=%u->%u framed=%u(val=%#x,bv=%u,r=%#x,b=%#x)\n",
         __atomic_load_n(&gBootZapOk, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootBeginStatus, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootNopOk, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootIrqBefore, __ATOMIC_RELAXED),
-        __atomic_load_n(&gBootIrqAfter, __ATOMIC_RELAXED));
+        __atomic_load_n(&gBootIrqAfter, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootFramedOk, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootFramedVal, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootFramedBv, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootFramedRptr, __ATOMIC_RELAXED),
+        __atomic_load_n(&gBootFramedBvr, __ATOMIC_RELAXED));
+    if (const volatile uint32_t *r0w = static_cast<const volatile uint32_t *>(gRingMem[0].mapping())) {
+        const uint32_t mask = uint32_t(A740_RING_BYTES / 4u - 1u);
+        const uint32_t start = (curRptr - 16u) & mask;
+        add("r0[%#x..+24]:", start);
+        for (uint32_t i = 0; i < 24u; ++i) add(" %08x", r0w[(start + i) & mask]);
+        add("\n");
+    }
+    if (ib1Addr && !(ib1Addr & 3u)) {
+        uint64_t pa = 0u;
+        if (translateIova(ib1Addr, &pa)) {
+            const size_t avail = 4096u - size_t(pa & 0xfffULL);
+            const size_t nw = avail / 4u < 32u ? avail / 4u : 32u;
+            uint32_t w[32]{};
+            if (nw && readPhysBytes(pa, w, nw * 4u)) {
+                add("ib1@%#llx(pa=%#llx):", static_cast<unsigned long long>(ib1Addr), static_cast<unsigned long long>(pa));
+                for (size_t i = 0; i < nw; ++i) add(" %08x", w[i]);
+                add("\n");
+            }
+        }
+    }
+    if (ib2Addr && !(ib2Addr & 3u)) {
+        uint64_t pa = 0u;
+        if (translateIova(ib2Addr, &pa)) {
+            const size_t avail = 4096u - size_t(pa & 0xfffULL);
+            const size_t nw = avail / 4u < 16u ? avail / 4u : 16u;
+            uint32_t w[16]{};
+            if (nw && readPhysBytes(pa, w, nw * 4u)) {
+                add("ib2@%#llx(pa=%#llx):", static_cast<unsigned long long>(ib2Addr), static_cast<unsigned long long>(pa));
+                for (size_t i = 0; i < nw; ++i) add(" %08x", w[i]);
+                add("\n");
+            }
+        }
+    }
     if (ready && used + 1u < size) {
         const size_t n = gTurnipDevice.describe(out + used, size - used);
         used += n < size - used ? n : size - used - 1u;
