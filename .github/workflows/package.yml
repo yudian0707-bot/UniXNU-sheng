@@ -11,9 +11,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "GitHub-hosted macOS runner label (macos-26 default; macos-15 fallback when macos-26 capacity is short)"
+        description: "macOS runner label (namespace-profile-macos26 Apple Silicon default; macos-26 / macos-26-intel fallback)"
         type: string
-        default: "macos-26"
+        default: "namespace-profile-macos26"
       os:
         description: "OS profile of the images"
         type: choice
