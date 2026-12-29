@@ -44,7 +44,7 @@ on:
       turnip_bundle_run_id:
         description: "GitHub Actions run ID containing turnipmetal-a740-bundle artifact"
         type: string
-        default: "52504093518"
+        default: "52576729419"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
@@ -270,7 +270,7 @@ jobs:
           python3 device/scripts/check-gpu-dcvs-policy-host.py
           git init -q UniXNU-sm8550-common
           git -C UniXNU-sm8550-common remote add origin https://github.com/UniXNU/UniXNU-sm8550-common.git
-          git -C UniXNU-sm8550-common fetch -q --depth 1 origin 507be685956d29a7e0f256f44547b732618c5375
+          git -C UniXNU-sm8550-common fetch -q --depth 1 origin e595ea04228e89752c1081a75bdcdbc513c473d9
           git -C UniXNU-sm8550-common checkout -q FETCH_HEAD
           python3 device/scripts/check-dpu9-backend-host.py
           rm -rf UniXNU-sm8550-common

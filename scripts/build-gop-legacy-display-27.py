@@ -124,13 +124,26 @@ if MACOS and BUILD == '26C5035r':
     abi['names']['getBlock'] = ['opaque333_216042', 'EP4taskjjPKyjPhm']
     abi['names']['getBlockSize'] = ['opaque339_110765', 'EP4taskjPj']
 by_slot = {slot: name for name, slot in abi['methods'].items()}
+if MACOS:
+    # Both displays override cleanup. Only the internal one overrides setProperties.
+    # Qualified calls need the originals even when neither vtable imports them.
+    for slot, symbol, declaration in (
+        (100, '__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject', '_ZN15IORegistryEntry13setPropertiesEP8OSObject'),
+        (471, '__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv', '_ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv'),
+    ):
+        require(abi['bindings'].get(symbol) == hex(slots[slot][0]) and
+                slots[slot][1] == discriminator(declaration), f'Invalid original binding for slot {slot}: {symbol}')
+PLANAR_BINDINGS = {'_native_legacy_surface_plane_' + field for field in
+                   ('offset', 'stride', 'width', 'height', 'element', 'size')} | {'_native_legacy_surface_copy_value'}
+HAS_PLANAR_IOSURFACE = all(int(abi['bindings'].get(symbol, '0'), 16) != 0 for symbol in PLANAR_BINDINGS)
+require(HAS_PLANAR_IOSURFACE or (not MACOS and PLANAR_BINDINGS.isdisjoint(abi['bindings'])),
+        'Incomplete planar IOSurface bindings')
 PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
 pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
 renames = []
 for base, (name, suffix) in abi['names'].items():
-    is_const = PROTOTYPES.get(base, '').rstrip().endswith('const')
-    prefix = '_ZNK25IOMobileFramebufferLegacy' if is_const else '_ZN25IOMobileFramebufferLegacy'
-    mangled = f'{prefix}{len(name)}{name}{suffix}'
+    cv = 'K' if PROTOTYPES.get(base, '').rstrip().endswith(' const') else ''
+    mangled = f'_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
     slot = abi['methods'].get(base) or int(base[len('opaque'):])
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
@@ -143,6 +156,11 @@ MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     ) if MACOS else ''
 PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
+CLEAR_QUEUE_DEFINE = (
+    '#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1\n' if 'clear_up_swap_queue_gated' in abi['methods']
+    else '#define NATIVE_LEGACY_CANCEL_SWAPS 1\n'
+)
+DIGITAL_MODE_BLOCK_DEFINE = '#define NATIVE_LEGACY_DIGITAL_MODE_BLOCK 1\n' if 'getDigitalModeBlock' in abi['methods'] else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original iPadOS 27 (24A446) class, generated from {ABI_PATH.name}. Each original slot is declared
 // under a name whose pointer-authentication discriminator is the original slot's diversity (the names below), so original
@@ -157,8 +175,8 @@ static constexpr unsigned kLegacyVsyncClients={D['vsync_clients']};
 static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
-{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+#define NATIVE_LEGACY_HAS_PLANAR_IOSURFACE {int(HAS_PLANAR_IOSURFACE)}
+{CLEAR_QUEUE_DEFINE}{DIGITAL_MODE_BLOCK_DEFINE}{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -227,12 +245,52 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-if MACOS and BUILD == '26C5035r':
-    # Patch a copy of NativeLegacyDisplay.cpp inside build/ (never mutating ../UniXNU) to forward
-    # slots 309/314 into ShengDpu9Backend's DSPP0+DSPP1 PCC v4.0 Night Shift/True Tone hooks,
-    # expose multi-Hz NT36532E TimingElements (120/144/90/60 Hz), and implement getBlock/getBlockSize
-    # (slots 333/339, block 65) + dynamic setDigitalOutMode.
-    nld_orig = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
+
+# The board probe and the owned support code, compiled with the kernel's own C++ flags.
+r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+
+
+def compile_cpp(src, dst, extra=(), *, record=False):
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    if record:
+        (OUT / 'compile-command.json').write_text(json.dumps(cmd, indent=2) + '\n')
+        result = subprocess.run(cmd, cwd=r['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=300)
+        (OUT / 'compile.log').write_text(result.stdout)
+        require(not result.returncode, result.stdout[-6000:])
+    else:
+        run(cmd, cwd=r['directory'])
+
+
+frontend = OUT / 'sheng-gop'
+paired = MACOS and BUILD == '26C5035r' and HAS_PLANAR_IOSURFACE
+if paired:
+    from sheng_dpu9_frontend import INCLUDES, OUTPUTS, stage_frontend
+
+    gop = ROOT / 'drivers/GopFramebuffer'
+    display = ROOT / 'kits/sheng/display'
+    stage_frontend(gop, display, frontend)
+    # Overlay sheng PCC Night Shift / True Tone (slots 309/314), multi-Hz NT36532E
+    # TimingElements (120/144/90/60 Hz, slots 333/339), and TurnipMetal wake/UBWC hooks
+    # onto the staged v1.1.1 4-layer frontend copy (never mutating ../UniXNU).
+    nld_src = frontend / 'NativeLegacyDisplay.cpp'
+    nld_orig = nld_src.read_text()
     cls_anchor = 'class NativeLegacyDisplay : public IOMobileFramebufferLegacy'
     mtx_anchor = '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}'
     get_refresh_anchor = (
@@ -301,11 +359,10 @@ if MACOS and BUILD == '26C5035r':
         ('setDigitalOutMode', dom_anchor),
     ):
         require(nld_orig.count(anchor) == 1, f'Unique NativeLegacyDisplay {label} anchor (found {nld_orig.count(anchor)})')
-    turnip_dir = Path(os.environ.get('TURNIP_METAL_DIR') or DEVICE.parent / 'TurnipMetal')
+    turnip_dir = Path(os.environ.get('TURNIP_METAL_DIR') or (ROOT / 'kits/sheng').resolve().parent.parent / 'TurnipMetal')
     nld_turnip = (turnip_dir / 'kernel/GpuDevice.cpp').is_file()
     turnip_wake_reg = 'native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
     turnip_wake_unreg = 'if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);'
-    turnip_one_layer_anchor = '        } else {\n            publishOneLayer();removeProperty("IOMFBDisableFlip");\n        }'
     turnip_ubwc_probe_anchor = (
         '        if(!isVideo && anchorPa && !(anchorPa&0xfff) && backendActive &&\n'
         '           &native_dpu_ubwc_ready && native_dpu_ubwc_ready() && &native_dpu_retain_ubwc_companion) {\n'
@@ -325,7 +382,6 @@ if MACOS and BUILD == '26C5035r':
     if nld_turnip:
         require(nld_orig.count(turnip_wake_reg) == 1, f'Unique NativeLegacyDisplay wake register anchor (found {nld_orig.count(turnip_wake_reg)})')
         require(nld_orig.count(turnip_wake_unreg) == 1, f'Unique NativeLegacyDisplay wake unregister anchor (found {nld_orig.count(turnip_wake_unreg)})')
-        require(nld_orig.count(turnip_one_layer_anchor) == 1, f'Unique NativeLegacyDisplay one-layer anchor (found {nld_orig.count(turnip_one_layer_anchor)})')
         require(nld_orig.count(turnip_ubwc_probe_anchor) == 1, f'Unique NativeLegacyDisplay UBWC probe anchor (found {nld_orig.count(turnip_ubwc_probe_anchor)})')
         require(nld_orig.count(turnip_ubwc_map_anchor) == 1, f'Unique NativeLegacyDisplay UBWC map anchor (found {nld_orig.count(turnip_ubwc_map_anchor)})')
         require(nld_orig.count(turnip_ubwc_evict_anchor) == 1, f'Unique NativeLegacyDisplay UBWC evict anchor (found {nld_orig.count(turnip_ubwc_evict_anchor)})')
@@ -351,33 +407,6 @@ if MACOS and BUILD == '26C5035r':
         ).replace(
             turnip_wake_unreg,
             turnip_wake_unreg + '\n        sheng_turnip_gpu_register_display_wake(nullptr,nullptr);',
-            1,
-        ).replace(
-            turnip_one_layer_anchor,
-            '        } else {\n'
-            '            publishOneLayer();removeProperty("IOMFBDisableFlip");\n'
-            '            if(backendActive && sheng_dpu9_turnip_ubwc_enabled()) {\n'
-            '                constexpr uint64_t kMaxComp=64ULL<<20;\n'
-            '                setProperty("IOMFBMaxCompressedSizeInBytes",kMaxComp,64);\n'
-            '                setProperty("IOMFBCompressionSupport",1ULL,32);\n'
-            '                setProperty("IOMFBAsyncRGBCompressionSupport",0ULL,32);\n'
-            '                if(OSDictionary *srcOrig=OSDynamicCast(OSDictionary,getProperty("IOMFBMaxSrcPixels"))) {\n'
-            '                    if(OSDictionary *srcCopy=OSDictionary::withDictionary(srcOrig)) {\n'
-            '                        OSNumber *nBytes=OSNumber::withNumber(kMaxComp,64);\n'
-            '                        OSNumber *nComp=OSNumber::withNumber(1ULL,32);\n'
-            '                        OSNumber *nAsync=OSNumber::withNumber(0ULL,32);\n'
-            '                        if(nBytes && nComp && nAsync &&\n'
-            '                           srcCopy->setObject("IOMFBMaxCompressedSizeInBytes",nBytes) &&\n'
-            '                           srcCopy->setObject("IOMFBCompressionSupport",nComp) &&\n'
-            '                           srcCopy->setObject("IOMFBAsyncRGBCompressionSupport",nAsync)) {\n'
-            '                            setProperty("IOMFBMaxSrcPixels",srcCopy);\n'
-            '                        }\n'
-            '                        OSSafeReleaseNULL(nBytes);OSSafeReleaseNULL(nComp);OSSafeReleaseNULL(nAsync);\n'
-            '                        srcCopy->release();\n'
-            '                    }\n'
-            '                }\n'
-            '            }\n'
-            '        }',
             1,
         ).replace(
             turnip_ubwc_probe_anchor,
@@ -533,35 +562,17 @@ if MACOS and BUILD == '26C5035r':
         '    }',
         1,
     )
-    nld_patch_dir = OUT / 'patched'
-    nld_patch_dir.mkdir(exist_ok=True)
-    nld_src = nld_patch_dir / 'NativeLegacyDisplay.cpp'
     nld_src.write_text(nld_patched)
-    nld_recipe = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
-    nld_cmd, nld_args, nld_i = [], nld_recipe['arguments'], 0
-    while nld_i < len(nld_args):
-        value = nld_args[nld_i]
-        if value == nld_recipe['file']:
-            nld_cmd.append(str(nld_src))
-        elif value == '-o':
-            nld_cmd += ['-o', str(OUT / 'NativeLegacyDisplay.o')]
-            nld_i += 1
-        elif value in ('-MF', '-MT', '-MJ'):
-            nld_i += 1
-        elif value == '-Xclang' and nld_args[nld_i + 1].startswith('-W'):
-            nld_i += 1
-        elif not value.startswith('-W'):
-            nld_cmd.append(value)
-        nld_i += 1
-    nld_cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
-                '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier',
-                '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer')]
-    run(nld_cmd, cwd=nld_recipe['directory'])
-    check_object((OUT / 'NativeLegacyDisplay.o').read_bytes(), 'NativeLegacyDisplay')
-    print(f'NativeLegacyDisplay (PCC Night Shift patched): -Werror build and {TRIPLE} object audit passed')
+    destination = OUT / 'NativeLegacyDisplay.o'
+    compile_cpp(nld_src, destination,
+                ('-I', str(OUT), '-I', str(gop)), record=True)
+    check_object(destination.read_bytes(), 'NativeLegacyDisplay')
+    library = OUT / 'libNativeLegacyDisplay.a'
+    library.unlink(missing_ok=True)
+    run(['xcrun', 'ar', 'rcs', library, destination])
+    print(f'NativeLegacyDisplay (v1.1.1 4-layer + PCC Night Shift + multi-Hz + Turnip UBWC={nld_turnip}): -Werror build passed')
 else:
     print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
-
 
 
 def macho(data):
@@ -634,30 +645,7 @@ llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
-# The board probe and the owned support code, compiled with the kernel's own C++ flags.
-r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 source = ROOT / 'kits/sheng/LegacyDisplayProbe.cpp'
-
-
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r['arguments'], 0
-    while i < len(args):
-        value = args[i]
-        if value == r['file']:
-            cmd.append(str(src))
-        elif value == '-o':
-            cmd += ['-o', str(dst)]
-            i += 1
-        elif value in ('-MF', '-MT', '-MJ'):
-            i += 1
-        elif value == '-Xclang' and args[i + 1].startswith('-W'):
-            i += 1
-        elif not value.startswith('-W'):
-            cmd.append(value)
-        i += 1
-    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
 
 
 def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
@@ -771,7 +759,7 @@ extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {ret
 extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
-''' if '_native_legacy_surface_plane_offset' not in abi['bindings'] else ''))
+''' if not HAS_PLANAR_IOSURFACE else ''))
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'
@@ -1030,8 +1018,12 @@ TURNIP = Path(os.environ.get('TURNIP_METAL_DIR') or DEVICE.parent / 'TurnipMetal
 HAS_TURNIP = MACOS and BUILD == '26C5035r' and (TURNIP / 'kernel/GpuDevice.cpp').is_file()
 board_objects = []
 audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
-dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform')) + (
-    ('-DSHENG_TURNIP_GPU=1', '-I', str(KITS)) if HAS_TURNIP else ())
+dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
+if paired:
+    # Compile both translation units against the same optional capabilities.
+    dpu9_extra = ('-I', str(frontend), '-DSHENG_DPU_PHYSICAL_DISPLAY=1', *dpu9_extra)
+if HAS_TURNIP:
+    dpu9_extra = (*dpu9_extra, '-DSHENG_TURNIP_GPU=1', '-I', str(KITS))
 gpu_power_extra = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                     'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))) + (
     ('-DSHENG_TURNIP_GPU=1', '-I', str(KITS)) if HAS_TURNIP else ())
@@ -1708,6 +1700,11 @@ if stock_manifest:
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 
+if paired:
+    sources += [ROOT / 'scripts/sheng_dpu9_frontend.py', display / 'GopFramebuffer.patch']
+    sources += [frontend / name for name in (*OUTPUTS, *INCLUDES)]
+
+
 def source_name(path):
     try:
         return str(path.relative_to(ROOT))
@@ -1716,7 +1713,7 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    page_size=PAGE_SIZE,
+    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired,
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
