@@ -314,12 +314,40 @@ jobs:
             LLVM_DIR="$(pwd)/llvm-prebuilt"
             mkdir -p "$LLVM_DIR"
             curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" | tar -xJf - -C "$LLVM_DIR" --strip-components=1
+            # Wrap LLVM 19 llvm-objcopy to add Mach-O --globalize-symbol support (upstreamed in LLVM 20).
+            mv "$LLVM_DIR/bin/llvm-objcopy" "$LLVM_DIR/bin/llvm-objcopy-real"
+            cp -f device/scripts/llvm-objcopy-macho-wrap.py "$LLVM_DIR/bin/llvm-objcopy"
+            chmod +x "$LLVM_DIR/bin/llvm-objcopy"
+            # Expose prebuilt LLVM at Homebrew's expected prefix for scripts calling $(brew --prefix llvm)/bin/*.
+            BREW_LLVM_PREFIX=$(brew --prefix llvm)
+            if [ ! -x "$BREW_LLVM_PREFIX/bin/llvm-objcopy" ]; then
+              mkdir -p "$(dirname "$BREW_LLVM_PREFIX")"
+              ln -sfn "$LLVM_DIR" "$BREW_LLVM_PREFIX"
+            fi
             for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
               ln -sf "$LLVM_DIR/bin/$name" "$TOOLCHAIN_DIR/$name"
             done
             for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip; do
               [ -x "$LLVM_DIR/bin/$name" ] && ln -sf "$LLVM_DIR/bin/$name" "$HOME/.local/bin/$name"
             done
+            # Self-test Mach-O --remove-section + --globalize-symbol wrapper before investing in XNU build.
+            python3 - <<'PY'
+            import pathlib, subprocess, tempfile
+            with tempfile.TemporaryDirectory() as td:
+                d = pathlib.Path(td)
+                src = d / 'globtest.cpp'
+                src.write_text('struct S { S(); }; S::S() {} static S g_s;\n')
+                obj, late, linked = d / 'globtest.o', d / 'globtest.late.o', d / 'globtest.linked.o'
+                sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+                subprocess.run(['xcrun', 'clang++', '-target', 'arm64e-apple-ios17.0', '-isysroot', sdk, '-c', str(src), '-o', str(obj)], check=True)
+                subprocess.run([str(pathlib.Path.home() / '.local/bin/llvm-objcopy'),
+                                '--remove-section=__DATA,__mod_init_func',
+                                '--globalize-symbol=__GLOBAL__sub_I_globtest.cpp', str(obj), str(late)], check=True)
+                syms = subprocess.check_output([str(pathlib.Path.home() / '.local/bin/llvm-nm'), '-g', str(late)], text=True)
+                assert '__GLOBAL__sub_I_globtest.cpp' in syms, f'globalize failed: {syms}'
+                subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', str(late), '-o', str(linked)], check=True)
+                print('llvm-objcopy Mach-O --globalize-symbol self-test PASSED')
+            PY
             # Prebuilt ipsw and glslang.
             curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" | tar -xzf - -C "$HOME/.local/bin" ipsw
             GLSL_DIR="$(pwd)/glslang-prebuilt"
@@ -459,7 +487,7 @@ jobs:
             export UNIXNU_LAB_PASSWORD="password"
             echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
           fi
-          if ! xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -dM -E - </dev/null | grep -q __ARM_ARCH_8_2__; then
+          if ! xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -dM -E - </dev/null | grep -q __ARM_ARCH_8_2__; then
             export XNU_EXTRA_CFLAGS="-march=armv8.2-a -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
             echo "Enabled -march=armv8.2-a in XNU_EXTRA_CFLAGS for CAS os_atomic_rmw_loop() on $(xcodebuild -version | tr '\n' ' ')"
           fi
