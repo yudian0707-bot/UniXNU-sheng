@@ -317,6 +317,9 @@ jobs:
             for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
               ln -sf "$LLVM_DIR/bin/$name" "$TOOLCHAIN_DIR/$name"
             done
+            for name in llvm-objcopy llvm-nm llvm-ar llvm-ranlib llvm-strip; do
+              [ -x "$LLVM_DIR/bin/$name" ] && ln -sf "$LLVM_DIR/bin/$name" "$HOME/.local/bin/$name"
+            done
             # Prebuilt ipsw and glslang.
             curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" | tar -xzf - -C "$HOME/.local/bin" ipsw
             GLSL_DIR="$(pwd)/glslang-prebuilt"
