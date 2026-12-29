@@ -15,6 +15,7 @@
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
@@ -31,6 +32,7 @@
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern volatile uint32_t native_adreno_cp_aperture[4];
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak));
 kern_return_t OSKextLoadKextWithIdentifier(const char *);
 void turnip_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_TurnipAccelerator.cpp");
 IOService *turnip_accelerator_allocate(void);
@@ -120,6 +122,8 @@ GpuRange gRingRange[GpuRings::Count], gMemptrsRange[GpuRings::Count], gRecordRan
 
 thread_call_t gRetireCall = nullptr;
 thread_call_t gFaultCall = nullptr;
+IOLock *gMultiRingOobLock = nullptr;
+bool gMultiRingOobHeld = false;
 volatile uint32_t gTurnipActive = 0u;
 volatile uint32_t gTurnipReady = 0u;
 volatile uint32_t gTurnipIrqAttached = 0u;
@@ -309,8 +313,42 @@ IOReturn powerAcquire(void *)
     if (gOps.oobAcquire && !gOps.oobAcquire(nullptr)) return kIOReturnNotReady;
     return kIOReturnSuccess;
 }
+bool multiRingBusy()
+{
+    if (gTurnipRings.current() != GpuRings::Desktop || gTurnipRings.switching()) return true;
+    for (unsigned r = 1u; r < GpuRings::Count; ++r) {
+        const A740Ring &ring = gTurnipRings.ringAt(r);
+        if (int32_t(ring.lastSubmitted() - ring.completed()) > 0) return true;
+    }
+    return false;
+}
+void holdMultiRingOobIfNeeded()
+{
+    if (!gOps.oobAcquire || !gMultiRingOobLock) return;
+    if (!multiRingBusy()) return;
+    IOLockLock(gMultiRingOobLock);
+    if (!gMultiRingOobHeld && multiRingBusy()) {
+        if (gOps.oobAcquire(nullptr)) {
+            gMultiRingOobHeld = true;
+        }
+    }
+    IOLockUnlock(gMultiRingOobLock);
+}
+void releaseMultiRingOobIfIdle()
+{
+    if (!gOps.oobRelease || !gMultiRingOobLock) return;
+    bool doRelease = false;
+    IOLockLock(gMultiRingOobLock);
+    if (gMultiRingOobHeld && !multiRingBusy()) {
+        gMultiRingOobHeld = false;
+        doRelease = true;
+    }
+    IOLockUnlock(gMultiRingOobLock);
+    if (doRelease) gOps.oobRelease(nullptr);
+}
 void powerRelease(void *)
 {
+    holdMultiRingOobIfNeeded();
     if (gOps.oobRelease) gOps.oobRelease(nullptr);
 }
 bool powerAwake(void *) { return true; }
@@ -357,6 +395,7 @@ bool waitDesktopFence(uint32_t target, unsigned timeoutMs)
 void turnipRetireWork(thread_call_param_t, thread_call_param_t)
 {
     gTurnipDevice.retired();
+    releaseMultiRingOobIfIdle();
 }
 
 void turnipFaultWork(thread_call_param_t, thread_call_param_t)
@@ -431,9 +470,9 @@ void turnipGpuIrq(void *)
         }
         scheduleFault = (gFaultCall != nullptr);
     }
+    gTurnipDevice.completed();
     if (gOps.irqExit) gOps.irqExit(ifpc);
     if (scheduleFault) thread_call_enter(gFaultCall);
-    gTurnipDevice.completed();
     if (gRetireCall) thread_call_enter(gRetireCall);
     if (status & ((1u << 20) | (1u << 8))) {
         void (*cb)(void *) = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
@@ -447,7 +486,12 @@ void turnipTickThread(void *, wait_result_t)
     for (;;) {
         IOSleep(1000);
         if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) continue;
-        gTurnipDevice.tick();
+        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) continue;
+        if (powerAcquire(nullptr) == kIOReturnSuccess) {
+            gTurnipDevice.tick();
+            powerRelease(nullptr);
+        }
+        releaseMultiRingOobIfIdle();
         if (++seconds >= 60u) {
             seconds = 0u;
             uint64_t gpu = 0u;
@@ -849,6 +893,7 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     cfg.output_bits = oas;
     cfg.render_reserve = kRenderReserveBytes;
 
+    gMultiRingOobLock = IOLockAlloc();
     status = GpuStart(&gTurnipDevice, accel, cfg);
     if (status) {
         accel->detach(attachParent);
@@ -1001,9 +1046,9 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         }
         if (needOob && oobHeld && gOps.oobRelease) gOps.oobRelease(nullptr);
     }
-    add("rings: cur=%u sw=%u fail=%u nudges=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
+    add("rings: cur=%u sw=%u fail=%u nudges=%u mroob=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
         gTurnipRings.current(), gTurnipRings.switching() ? 1u : 0u, gTurnipRings.failed() ? 1u : 0u,
-        gTurnipRings.nudgeCount(), gTurnipRings.submitted(), gTurnipRings.retired(),
+        gTurnipRings.nudgeCount(), gMultiRingOobHeld ? 1u : 0u, gTurnipRings.submitted(), gTurnipRings.retired(),
         gTurnipRings.ringAt(0).lastSubmitted(), gTurnipRings.ringAt(0).completed(),
         gTurnipRings.ringAt(0).writeIndex(), gTurnipRings.ringAt(0).given(), gTurnipRings.ringAt(0).rptrShadow(),
         gTurnipRings.ringAt(1).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(1).completed() & 0x3fffffffu,
