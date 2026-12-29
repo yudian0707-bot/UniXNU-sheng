@@ -282,21 +282,58 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR" "$HOME/.local/bin"
+          if [ "$(uname -m)" = "arm64" ]; then
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          else
+            export HOMEBREW_NO_INSTALL_UPGRADE=1
+            export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+            # Install small pre-bottled/fast formulas without upgrading preinstalled cmake/python/openssl.
+            NEED_BREW=()
+            command -v dtc >/dev/null || NEED_BREW+=(dtc)
+            command -v mcopy >/dev/null || NEED_BREW+=(mtools)
+            command -v ninja >/dev/null || NEED_BREW+=(ninja)
+            command -v pkg-config >/dev/null || NEED_BREW+=(pkgconf)
+            command -v unifdef >/dev/null || NEED_BREW+=(unifdef)
+            command -v zstd >/dev/null || NEED_BREW+=(zstd)
+            [ -d "$(brew --prefix bison 2>/dev/null || true)/bin" ] || NEED_BREW+=(bison)
+            [ -d "$(brew --prefix openssl@3 2>/dev/null || true)/lib" ] || NEED_BREW+=(openssl@3)
+            if [ "${#NEED_BREW[@]}" -gt 0 ]; then
+              brew install "${NEED_BREW[@]}"
+            fi
+            BISON_PREFIX=$(brew --prefix bison)
+            # Prebuilt LLVM 19.1.7 x86_64 (includes clang + lld-link + llvm-lib/rc/nm/objcopy).
+            LLVM_DIR="$(pwd)/llvm-prebuilt"
+            mkdir -p "$LLVM_DIR"
+            curl -fsSL "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" | tar -xJf - -C "$LLVM_DIR" --strip-components=1
+            for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "$LLVM_DIR/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            # Prebuilt ipsw and glslang.
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" | tar -xzf - -C "$HOME/.local/bin" ipsw
+            GLSL_DIR="$(pwd)/glslang-prebuilt"
+            mkdir -p "$GLSL_DIR"
+            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" | tar -xzf - -C "$GLSL_DIR"
+            cp -f "$GLSL_DIR"/bin/glslang* "$HOME/.local/bin/"
+            if ! command -v rustup >/dev/null && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            fi
+            export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+          fi
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
+            echo "$HOME/.local/bin"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -317,6 +354,9 @@ jobs:
           fi
           rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
           rustup default "$RUST_CHANNEL"
+          if [ "$(uname -m)" != "arm64" ]; then
+            rustup target add aarch64-apple-darwin || true
+          fi
 
           # Fail fast, naming the tool, before building.
           ok=1
