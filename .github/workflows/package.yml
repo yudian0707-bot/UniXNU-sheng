@@ -331,23 +331,7 @@ jobs:
               [ -x "$LLVM_DIR/bin/$name" ] && ln -sf "$LLVM_DIR/bin/$name" "$HOME/.local/bin/$name"
             done
             # Self-test Mach-O --remove-section + --globalize-symbol wrapper before investing in XNU build.
-            python3 - <<'PY'
-            import pathlib, subprocess, tempfile
-            with tempfile.TemporaryDirectory() as td:
-                d = pathlib.Path(td)
-                src = d / 'globtest.cpp'
-                src.write_text('struct S { S(); }; S::S() {} static S g_s;\n')
-                obj, late, linked = d / 'globtest.o', d / 'globtest.late.o', d / 'globtest.linked.o'
-                sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-                subprocess.run(['xcrun', 'clang++', '-target', 'arm64e-apple-ios17.0', '-isysroot', sdk, '-c', str(src), '-o', str(obj)], check=True)
-                subprocess.run([str(pathlib.Path.home() / '.local/bin/llvm-objcopy'),
-                                '--remove-section=__DATA,__mod_init_func',
-                                '--globalize-symbol=__GLOBAL__sub_I_globtest.cpp', str(obj), str(late)], check=True)
-                syms = subprocess.check_output([str(pathlib.Path.home() / '.local/bin/llvm-nm'), '-g', str(late)], text=True)
-                assert '__GLOBAL__sub_I_globtest.cpp' in syms, f'globalize failed: {syms}'
-                subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', str(late), '-o', str(linked)], check=True)
-                print('llvm-objcopy Mach-O --globalize-symbol self-test PASSED')
-            PY
+            "$LLVM_DIR/bin/llvm-objcopy" --self-test
             # Prebuilt ipsw and glslang.
             curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" | tar -xzf - -C "$HOME/.local/bin" ipsw
             GLSL_DIR="$(pwd)/glslang-prebuilt"

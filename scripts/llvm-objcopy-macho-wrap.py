@@ -113,8 +113,32 @@ def globalize_macho64(path: pathlib.Path, targets: set[str]) -> None:
     os.replace(tmp, path)
 
 
+def self_test() -> int:
+    import tempfile
+    bin_dir = pathlib.Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory() as td:
+        d = pathlib.Path(td)
+        src = d / 'globtest.cpp'
+        src.write_text('struct S { S(); }; S::S() {} static S g_s;\n')
+        obj, late, linked = d / 'globtest.o', d / 'globtest.late.o', d / 'globtest.linked.o'
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+        subprocess.run(['xcrun', 'clang++', '-target', 'arm64e-apple-ios17.0', '-isysroot', sdk,
+                        '-c', str(src), '-o', str(obj)], check=True)
+        subprocess.run([str(pathlib.Path(__file__).resolve()),
+                        '--remove-section=__DATA,__mod_init_func',
+                        '--globalize-symbol=__GLOBAL__sub_I_globtest.cpp', str(obj), str(late)], check=True)
+        syms = subprocess.check_output([str(bin_dir / 'llvm-nm'), '-g', str(late)], text=True)
+        if '__GLOBAL__sub_I_globtest.cpp' not in syms:
+            raise SystemExit(f'llvm-objcopy-wrap self-test failed: {syms}')
+        subprocess.run(['xcrun', 'ld', '-r', '-arch', 'arm64e', str(late), '-o', str(linked)], check=True)
+        print('llvm-objcopy Mach-O --globalize-symbol self-test PASSED')
+    return 0
+
+
 def main() -> int:
     args = sys.argv[1:]
+    if args == ['--self-test']:
+        return self_test()
     targets: set[str] = set()
     rest: list[str] = []
     i = 0
