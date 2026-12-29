@@ -148,6 +148,9 @@ volatile uint32_t gBootFramedVal = 0u;
 volatile uint32_t gBootFramedBv = 0u;
 volatile uint32_t gBootFramedRptr = 0u;
 volatile uint32_t gBootFramedBvr = 0u;
+volatile uint32_t gPrrOk = 0u;
+volatile uint32_t gPrrActlr = 0u;
+volatile uint64_t gPrrPhys = 0u;
 unsigned gSpaceBits = 0u;
 
 bool readPhysBytes(uint64_t phys, void *dst, size_t bytes)
@@ -254,7 +257,42 @@ void walkerFault(void *)
     }
 }
 
-IOReturn walkerDiscard(void *, uint64_t) { return kIOReturnUnsupported; }
+// Qualcomm SM8550 Adreno SMMU-500 hardware PRR (Partially Resident Resource):
+// ARM_SMMU_GFX_PRR_CFG_LADDR = 0x6008, UADDR = 0x600C, CB_ACTLR bit 5 = GFX_ACTLR_PRR.
+IOReturn walkerDiscard(void *, uint64_t physical)
+{
+    constexpr size_t kPrrCfgLo = 0x6008u;
+    constexpr size_t kPrrCfgHi = 0x600cu;
+    constexpr uint32_t kActlrPrrBit = 1u << 5;
+    if (!gContextOffset || !gSmmuIo.read32 || !gSmmuIo.write32 || gSmmuMmio.bytes < 0x6010u) {
+        return kIOReturnUnsupported;
+    }
+    const uint32_t lo = uint32_t(physical);
+    const uint32_t hi = uint32_t(physical >> 32);
+    if (gSmmuIo.write32(gSmmuIo.cookie, kPrrCfgLo, lo) ||
+        gSmmuIo.write32(gSmmuIo.cookie, kPrrCfgHi, hi)) {
+        return kIOReturnUnsupported;
+    }
+    uint32_t actlr = 0u;
+    if (gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset) + 0x4u, &actlr) ||
+        gSmmuIo.write32(gSmmuIo.cookie, size_t(gContextOffset) + 0x4u, actlr | kActlrPrrBit)) {
+        return kIOReturnUnsupported;
+    }
+    (void)gSmmuIo.barrier(gSmmuIo.cookie);
+    uint32_t rbLo = 0u, rbHi = 0u, rbActlr = 0u;
+    (void)gSmmuIo.read32(gSmmuIo.cookie, kPrrCfgLo, &rbLo);
+    (void)gSmmuIo.read32(gSmmuIo.cookie, kPrrCfgHi, &rbHi);
+    (void)gSmmuIo.read32(gSmmuIo.cookie, size_t(gContextOffset) + 0x4u, &rbActlr);
+    __atomic_store_n(&gPrrActlr, rbActlr, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPrrPhys, (uint64_t(rbHi) << 32) | rbLo, __ATOMIC_RELAXED);
+    if (rbLo != lo || rbHi != hi || !(rbActlr & kActlrPrrBit)) {
+        return kIOReturnUnsupported;
+    }
+    ArmSmmu4KProgramResult tlb{};
+    (void)ArmSmmu4KSyncContextTlb(&gSmmuIo, gContextOffset, kGpuAsid, 1u, 1000u, &tlb);
+    __atomic_store_n(&gPrrOk, 1u, __ATOMIC_RELEASE);
+    return kIOReturnSuccess;
+}
 
 IOReturn powerAcquire(void *) { return kIOReturnSuccess; }
 void powerRelease(void *) {}
@@ -919,7 +957,7 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         gTurnipRings.ringAt(1).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(1).completed() & 0x3fffffffu,
         gTurnipRings.ringAt(2).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(2).completed() & 0x3fffffffu,
         gTurnipRings.ringAt(3).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(3).completed() & 0x3fffffffu);
-    add("boot: zap=%u begin=%#x nop=%u irq=%u->%u framed=%u(val=%#x,bv=%u,r=%#x,b=%#x)\n",
+    add("boot: zap=%u begin=%#x nop=%u irq=%u->%u framed=%u(val=%#x,bv=%u,r=%#x,b=%#x) prr=%u(actlr=%#x,pa=%#llx)\n",
         __atomic_load_n(&gBootZapOk, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootBeginStatus, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootNopOk, __ATOMIC_RELAXED),
@@ -929,7 +967,10 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         __atomic_load_n(&gBootFramedVal, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootFramedBv, __ATOMIC_RELAXED),
         __atomic_load_n(&gBootFramedRptr, __ATOMIC_RELAXED),
-        __atomic_load_n(&gBootFramedBvr, __ATOMIC_RELAXED));
+        __atomic_load_n(&gBootFramedBvr, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPrrOk, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPrrActlr, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&gPrrPhys, __ATOMIC_RELAXED)));
     if (const volatile uint32_t *r0w = static_cast<const volatile uint32_t *>(gRingMem[0].mapping())) {
         const uint32_t mask = uint32_t(A740_RING_BYTES / 4u - 1u);
         const uint32_t start = (curRptr - 16u) & mask;
