@@ -1128,6 +1128,60 @@ bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes,
     return ok;
 }
 
+#if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
+uint32_t turnipSurfPixelFormat(const OSObject *) __asm("__ZNK9IOSurface14getPixelFormatEv");
+uint32_t turnipSurfPlaneCount(const OSObject *) __asm("__ZNK9IOSurface13getPlaneCountEv");
+uint64_t turnipSurfPlaneOffset(const OSObject *, uint32_t) __asm("__ZNK9IOSurface14getPlaneOffsetEj");
+uint64_t turnipSurfPlaneWidth(const OSObject *, uint32_t) __asm("__ZNK9IOSurface13getPlaneWidthEj");
+uint64_t turnipSurfPlaneHeight(const OSObject *, uint32_t) __asm("__ZNK9IOSurface14getPlaneHeightEj");
+uint64_t turnipSurfPlaneBytesPerElement(const OSObject *, uint32_t) __asm("__ZNK9IOSurface23getPlaneBytesPerElementEj");
+uint32_t turnipSurfPlaneElementWidth(const OSObject *, uint32_t) __asm("__ZNK9IOSurface20getPlaneElementWidthEj");
+uint32_t turnipSurfPlaneElementHeight(const OSObject *, uint32_t) __asm("__ZNK9IOSurface21getPlaneElementHeightEj");
+uint32_t turnipSurfCompressionTypeOfPlane(const OSObject *, uint32_t) __asm("__ZNK9IOSurface25getCompressionTypeOfPlaneEj");
+uint64_t turnipSurfAllocSize(const OSObject *) __asm("__ZNK9IOSurface12getAllocSizeEv");
+static constexpr uint64_t turnipUbwcAlign(uint64_t v, uint64_t a) { return (v + a - 1u) / a * a; }
+static bool gTurnipBootWanted = false;
+
+bool sheng_dpu9_turnip_ubwc_enabled(void) {
+    return gTurnipBootWanted && native_dpu_ubwc_ready() &&
+           __atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE) >= 2;
+}
+
+// Match TurnipMetal/SurfacePixels.h bit-for-bit for single-plane '&BGA' compressed IOSurfaces.
+// Returns true and registers in gUbwcEntries[] (compDesc=nullptr) when the surface carries
+// in-place UBWC 4.0 pixels; out_base_off receives the 4 KiB-aligned plane 0 offset.
+bool sheng_dpu9_probe_turnip_ubwc_surface(OSObject *surface, uint64_t anchor_pa,
+                                          uint64_t mem_bytes, uint64_t *out_base_off) {
+    if (out_base_off) *out_base_off = 0u;
+    if (!surface || !anchor_pa || (anchor_pa & 4095u) || !sheng_dpu9_turnip_ubwc_enabled()) return false;
+    if (turnipSurfPixelFormat(surface) != 0x26424741u) return false; // '&BGA'
+    if (turnipSurfPlaneCount(surface) != 1u) return false;
+    if (turnipSurfCompressionTypeOfPlane(surface, 0u) == 0u) return false;
+    const uint64_t planeOff = turnipSurfPlaneOffset(surface, 0u);
+    const uint64_t width = turnipSurfPlaneWidth(surface, 0u);
+    const uint64_t height = turnipSurfPlaneHeight(surface, 0u);
+    const uint64_t bpe = turnipSurfPlaneBytesPerElement(surface, 0u);
+    const uint32_t ew = turnipSurfPlaneElementWidth(surface, 0u);
+    const uint32_t eh = turnipSurfPlaneElementHeight(surface, 0u);
+    const uint64_t elemPixels = uint64_t(ew) * uint64_t(eh);
+    const uint64_t pixels = elemPixels ? elemPixels : 1u;
+    const uint64_t bpp = (bpe % pixels) ? 0u : (bpe / pixels);
+    const uint64_t allocSize = turnipSurfAllocSize(surface);
+    if (bpp != 4u || width < 64u || height == 0u || (planeOff & 4095u) != 0u) return false;
+    const uint64_t flagsRow = turnipUbwcAlign(turnipUbwcAlign(width, 16u) / 16u, 64u);
+    const uint64_t flags = turnipUbwcAlign(flagsRow * turnipUbwcAlign(turnipUbwcAlign(height, 4u) / 4u, 16u), 4096u);
+    const uint64_t row = turnipUbwcAlign(width * 4u, 256u);
+    const uint64_t tiles = turnipUbwcAlign(row * turnipUbwcAlign(height, 16u), 4096u);
+    const uint64_t total = flags + tiles;
+    if (total == 0u || total > 0xffffffffu || flags > 0xffffffffu || row > 0xffffu || flagsRow > 0xffffu) return false;
+    if (planeOff + total > allocSize || planeOff + total > mem_bytes) return false;
+    if (!native_adreno_note_ubwc_surface(anchor_pa, uint32_t(total), uint32_t(flags), uint32_t(row), uint32_t(flagsRow)))
+        return false;
+    if (out_base_off) *out_base_off = planeOff;
+    return true;
+}
+#endif
+
 bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
                                        uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2) {
     const bool ok = companion_desc && ubwcStoreEntry(anchor_pa, companion_desc, bytes, m0, m1, m2);
@@ -1463,6 +1517,7 @@ void sheng_dpu9_backend_probe(void) {
 #if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
     unsigned turnip = 0u;
     if (PE_parse_boot_argn("gpu-turnip", &turnip, sizeof(turnip)) && turnip == 1u) {
+        gTurnipBootWanted = true;
         ops = &gShengDpu9TurnipOps;
     }
 #endif

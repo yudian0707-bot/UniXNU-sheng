@@ -1282,6 +1282,57 @@ static inline void sheng_dp_edid_parse_dtd(struct ShengDpEdidInfo *info, const u
     sheng_dp_edid_add_mode(info, &m);
 }
 
+static inline int sheng_dp_edid_vic_timing(uint8_t vic, struct ShengDpTiming *out)
+{
+    memset(out, 0, sizeof(*out));
+    switch (vic) {
+    case 16u: // 1920x1080@60
+        out->pixel_clock_khz = 148500u;
+        out->h_active = 1920u; out->h_blank = 280u; out->h_front_porch = 88u; out->h_sync_width = 44u;
+        out->v_active = 1080u; out->v_blank = 45u;  out->v_front_porch = 4u;  out->v_sync_width = 5u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 60u;
+        return 1;
+    case 93u: case 103u: // 3840x2160@24
+        out->pixel_clock_khz = 297000u;
+        out->h_active = 3840u; out->h_blank = 1660u; out->h_front_porch = 1276u; out->h_sync_width = 88u;
+        out->v_active = 2160u; out->v_blank = 90u;   out->v_front_porch = 8u;    out->v_sync_width = 10u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 24u;
+        return 1;
+    case 94u: case 104u: // 3840x2160@25
+        out->pixel_clock_khz = 297000u;
+        out->h_active = 3840u; out->h_blank = 1440u; out->h_front_porch = 1056u; out->h_sync_width = 88u;
+        out->v_active = 2160u; out->v_blank = 90u;   out->v_front_porch = 8u;    out->v_sync_width = 10u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 25u;
+        return 1;
+    case 95u: case 105u: // 3840x2160@30
+        out->pixel_clock_khz = 297000u;
+        out->h_active = 3840u; out->h_blank = 560u; out->h_front_porch = 176u; out->h_sync_width = 88u;
+        out->v_active = 2160u; out->v_blank = 90u;  out->v_front_porch = 8u;   out->v_sync_width = 10u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 30u;
+        return 1;
+    case 97u: case 107u: // 3840x2160@60
+        out->pixel_clock_khz = 594000u;
+        out->h_active = 3840u; out->h_blank = 560u; out->h_front_porch = 176u; out->h_sync_width = 88u;
+        out->v_active = 2160u; out->v_blank = 90u;  out->v_front_porch = 8u;   out->v_sync_width = 10u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 60u;
+        return 1;
+    case 98u: // 4096x2160@24
+        out->pixel_clock_khz = 297000u;
+        out->h_active = 4096u; out->h_blank = 1404u; out->h_front_porch = 1020u; out->h_sync_width = 88u;
+        out->v_active = 2160u; out->v_blank = 90u;   out->v_front_porch = 8u;    out->v_sync_width = 10u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 24u;
+        return 1;
+    case 118u: case 120u: // 3840x2160@120 (CTA-861-G)
+        out->pixel_clock_khz = 1188000u;
+        out->h_active = 3840u; out->h_blank = 560u; out->h_front_porch = 176u; out->h_sync_width = 88u;
+        out->v_active = 2160u; out->v_blank = 90u;  out->v_front_porch = 8u;   out->v_sync_width = 10u;
+        out->h_sync_pos = 1u;  out->v_sync_pos = 1u; out->refresh_hz = 120u;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct ShengDpEdidInfo *out)
 {
     if (!out) return 0;
@@ -1345,6 +1396,17 @@ static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct 
                             out->audio_supported = 1u;
                             if (ch > out->audio_max_ch) out->audio_max_ch = ch;
                             if (b1 & 0x04u) out->audio_lpcm_48k = 1u;
+                        }
+                    }
+                } else if (tag == 2u) {
+                    // CTA-861 Video Data Block (RGB-capable SVD VICs, including 4K@60/120 VIC 97/107/118/120).
+                    for (unsigned s = 0u; s < blen; ++s) {
+                        const uint8_t svd = x[pos + s];
+                        const uint8_t vic = (svd >= 1u && svd <= 64u) ? svd :
+                                            (svd >= 129u && svd <= 192u) ? (uint8_t)(svd & 0x7fu) : svd;
+                        struct ShengDpTiming vt;
+                        if (sheng_dp_edid_vic_timing(vic, &vt)) {
+                            sheng_dp_edid_add_mode(out, &vt);
                         }
                     }
                 }

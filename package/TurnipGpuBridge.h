@@ -24,6 +24,14 @@ struct ShengTurnipBoardOps {
     void (*startDcvs)(void);
     const uint8_t *sqeImage;
     uint64_t sqeBytes;
+    bool ifpcWanted;
+    int (*buildIfpcPwrup)(void *buf, size_t cap, size_t *written);
+    bool (*oobAcquire)(void *cookie);
+    void (*oobRelease)(void *cookie);
+    bool (*gxLiveReady)(void);
+    bool (*irqEnter)(bool *ifpcOut);
+    void (*irqExit)(bool ifpc);
+    void (*activateIfpc)(void);
 };
 
 bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops);

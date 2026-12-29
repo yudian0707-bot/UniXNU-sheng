@@ -701,6 +701,9 @@ extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_impor
 extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
 extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
@@ -1725,6 +1728,19 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       "[gpu ifpc] en=%u active=%u gx=0x%x off=%u on=%u fw=%u fr=%u ffail=%u irqto=%u list=%u pauses=%u resumes=%u\n";
     const volatile uint32_t *ip = native_gpu_ifpc;
     DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9], ip[10], ip[11]);
+  }
+  if (&native_dpu9_stats && native_dpu9_stats[0] != 0) {
+    static const char f_dpu9[] BL_DC_STR =
+      "[dpu9] reg=%d pres=%d fast=%d full=%d lat=%d hbb=%d err=%d dcs=%d\n";
+    const volatile int32_t *s = native_dpu9_stats;
+    DD_PUT(f_dpu9, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+    if (&native_dpu9_ubwc_diag) {
+      static const char f_dpu9_ubwc[] BL_DC_STR =
+        "[dpu9 ubwc] mode=%d ready=%u dec=%x mdss144=%x ctrl2=%u pred=%u flips=%u uerr=%u last=%x reg=%u hbb=%u\n";
+      const volatile uint32_t *u = native_dpu9_ubwc_diag;
+      const int32_t m = &native_dpu9_ubwc_mode ? native_dpu9_ubwc_mode : 0;
+      DD_PUT(f_dpu9_ubwc, m, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+    }
   }
   if (&sheng_edge_cross_type_steals && &sheng_edge_idle_beside_excess) {
     static const char f_edge[] BL_DC_STR = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u\n";

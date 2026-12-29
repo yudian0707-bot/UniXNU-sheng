@@ -259,6 +259,27 @@ static void test_dpcd_and_edid(void)
     CHECK(info.modes[0].h_active == 3840u && info.modes[0].v_active == 2160u && info.modes[0].refresh_hz == 60u && info.modes[0].preferred == 1u);
     CHECK(info.modes[1].h_active == 2560u && info.modes[1].v_active == 1440u && info.modes[1].refresh_hz == 60u && info.modes[1].preferred == 0u);
 
+    // CTA-861 Video Data Block VIC 118 (3840x2160@120, 1188 MHz) parsed; YCbCr 4:2:0-only tag 7/0x0e ignored
+    {
+        uint8_t edid120[256];
+        memcpy(edid120, edid, sizeof(edid120));
+        uint8_t *c120 = edid120 + 128;
+        memset(c120, 0, 128);
+        c120[0] = 0x02u; c120[1] = 0x03u; c120[2] = 10u; c120[3] = 0x00u;
+        c120[4] = (2u << 5) | 2u; // Video Data Block, len=2
+        c120[5] = 118u;           // VIC 118: 3840x2160@120
+        c120[6] = 120u;           // VIC 120: 3840x2160@120 (deduped)
+        c120[7] = (7u << 5) | 2u; // Extended tag block: Y420VDB (0x0e), must NOT add RGB mode
+        c120[8] = 0x0eu;
+        c120[9] = 95u;
+        finalize_edid_checksum(c120);
+        struct ShengDpEdidInfo info120;
+        CHECK(sheng_dp_edid_parse(edid120, sizeof(edid120), &info120) == 1);
+        CHECK(info120.mode_count == 2u);
+        CHECK(info120.modes[1].h_active == 3840u && info120.modes[1].v_active == 2160u &&
+              info120.modes[1].refresh_hz == 120u && info120.modes[1].pixel_clock_khz == 1188000u);
+    }
+
     // Corrupt base checksum rejected
     edid[127] ^= 1u;
     CHECK(sheng_dp_edid_parse(edid, sizeof(edid), &info) == 0);

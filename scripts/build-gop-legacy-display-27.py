@@ -305,9 +305,30 @@ if MACOS and BUILD == '26C5035r':
     nld_turnip = (turnip_dir / 'kernel/GpuDevice.cpp').is_file()
     turnip_wake_reg = 'native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
     turnip_wake_unreg = 'if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);'
+    turnip_one_layer_anchor = '        } else {\n            publishOneLayer();removeProperty("IOMFBDisableFlip");\n        }'
+    turnip_ubwc_probe_anchor = (
+        '        if(!isVideo && anchorPa && !(anchorPa&0xfff) && backendActive &&\n'
+        '           &native_dpu_ubwc_ready && native_dpu_ubwc_ready() && &native_dpu_retain_ubwc_companion) {\n'
+        '            uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;\n'
+        '            if(native_dpu_retain_ubwc_companion(anchorPa,&compMem,&uTotal,&uOff,&uPitch,&uFlag)) {'
+    )
+    turnip_ubwc_map_anchor = (
+        '        IOMemoryDescriptor *mapMem=compMem?compMem:memory;\n'
+        '        if(compMem)memory->complete();\n'
+        '        unsigned count=0;bool ok=true;\n'
+        '        for(IOByteCount offset=0;offset<mapMem->getLength() && ok;) {'
+    )
+    turnip_ubwc_evict_anchor = (
+        '            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}\n'
+        '            else if(slot.memory){slot.memory->complete();}'
+    )
     if nld_turnip:
         require(nld_orig.count(turnip_wake_reg) == 1, f'Unique NativeLegacyDisplay wake register anchor (found {nld_orig.count(turnip_wake_reg)})')
         require(nld_orig.count(turnip_wake_unreg) == 1, f'Unique NativeLegacyDisplay wake unregister anchor (found {nld_orig.count(turnip_wake_unreg)})')
+        require(nld_orig.count(turnip_one_layer_anchor) == 1, f'Unique NativeLegacyDisplay one-layer anchor (found {nld_orig.count(turnip_one_layer_anchor)})')
+        require(nld_orig.count(turnip_ubwc_probe_anchor) == 1, f'Unique NativeLegacyDisplay UBWC probe anchor (found {nld_orig.count(turnip_ubwc_probe_anchor)})')
+        require(nld_orig.count(turnip_ubwc_map_anchor) == 1, f'Unique NativeLegacyDisplay UBWC map anchor (found {nld_orig.count(turnip_ubwc_map_anchor)})')
+        require(nld_orig.count(turnip_ubwc_evict_anchor) == 1, f'Unique NativeLegacyDisplay UBWC evict anchor (found {nld_orig.count(turnip_ubwc_evict_anchor)})')
     nld_patched = nld_orig.replace(
         cls_anchor,
         'extern "C" {\n'
@@ -315,7 +336,10 @@ if MACOS and BUILD == '26C5035r':
         'int native_dpu9_set_brightness_correction(uint32_t);\n'
         'int native_dpu9_set_refresh_hz(uint32_t);\n'
         'uint32_t native_dpu9_get_refresh_hz(void);\n'
-        + ('void sheng_turnip_gpu_register_display_wake(void (*)(void *), void *);\n' if nld_turnip else '')
+        + ('void sheng_turnip_gpu_register_display_wake(void (*)(void *), void *);\n'
+           'bool sheng_dpu9_turnip_ubwc_enabled(void);\n'
+           'bool sheng_dpu9_probe_turnip_ubwc_surface(OSObject *, uint64_t, uint64_t, uint64_t *);\n'
+           'void native_adreno_clear_ubwc_surface(uint64_t);\n' if nld_turnip else '')
         + '}\n' + cls_anchor,
         1,
     )
@@ -327,6 +351,55 @@ if MACOS and BUILD == '26C5035r':
         ).replace(
             turnip_wake_unreg,
             turnip_wake_unreg + '\n        sheng_turnip_gpu_register_display_wake(nullptr,nullptr);',
+            1,
+        ).replace(
+            turnip_one_layer_anchor,
+            '        } else {\n'
+            '            publishOneLayer();removeProperty("IOMFBDisableFlip");\n'
+            '            if(backendActive && sheng_dpu9_turnip_ubwc_enabled()) {\n'
+            '                constexpr uint64_t kMaxComp=64ULL<<20;\n'
+            '                setProperty("IOMFBMaxCompressedSizeInBytes",kMaxComp,64);\n'
+            '                setProperty("IOMFBCompressionSupport",1ULL,32);\n'
+            '                setProperty("IOMFBAsyncRGBCompressionSupport",0ULL,32);\n'
+            '                if(OSDictionary *srcOrig=OSDynamicCast(OSDictionary,getProperty("IOMFBMaxSrcPixels"))) {\n'
+            '                    if(OSDictionary *srcCopy=OSDictionary::withDictionary(srcOrig)) {\n'
+            '                        OSNumber *nBytes=OSNumber::withNumber(kMaxComp,64);\n'
+            '                        OSNumber *nComp=OSNumber::withNumber(1ULL,32);\n'
+            '                        OSNumber *nAsync=OSNumber::withNumber(0ULL,32);\n'
+            '                        if(nBytes && nComp && nAsync &&\n'
+            '                           srcCopy->setObject("IOMFBMaxCompressedSizeInBytes",nBytes) &&\n'
+            '                           srcCopy->setObject("IOMFBCompressionSupport",nComp) &&\n'
+            '                           srcCopy->setObject("IOMFBAsyncRGBCompressionSupport",nAsync)) {\n'
+            '                            setProperty("IOMFBMaxSrcPixels",srcCopy);\n'
+            '                        }\n'
+            '                        OSSafeReleaseNULL(nBytes);OSSafeReleaseNULL(nComp);OSSafeReleaseNULL(nAsync);\n'
+            '                        srcCopy->release();\n'
+            '                    }\n'
+            '                }\n'
+            '            }\n'
+            '        }',
+            1,
+        ).replace(
+            turnip_ubwc_probe_anchor,
+            '        uint64_t turnipUbwcBaseOff=0;\n'
+            '        if(!isVideo && anchorPa && !(anchorPa&0xfff) && backendActive &&\n'
+            '           &native_dpu_ubwc_ready && native_dpu_ubwc_ready() && &native_dpu_retain_ubwc_companion) {\n'
+            '            (void)sheng_dpu9_probe_turnip_ubwc_surface(surface,anchorPa,memory->getLength(),&turnipUbwcBaseOff);\n'
+            '            uint32_t uTotal=0,uOff=0,uPitch=0,uFlag=0;\n'
+            '            if(native_dpu_retain_ubwc_companion(anchorPa,&compMem,&uTotal,&uOff,&uPitch,&uFlag)) {',
+            1,
+        ).replace(
+            turnip_ubwc_map_anchor,
+            '        IOMemoryDescriptor *mapMem=compMem?compMem:memory;\n'
+            '        if(compMem)memory->complete();\n'
+            '        const IOByteCount mapStart=(!compMem && ubwc.active)?IOByteCount(turnipUbwcBaseOff):0;\n'
+            '        unsigned count=0;bool ok=true;\n'
+            '        for(IOByteCount offset=mapStart;offset<mapMem->getLength() && ok;) {',
+            1,
+        ).replace(
+            turnip_ubwc_evict_anchor,
+            '            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}\n'
+            '            else if(slot.memory){if(slot.ubwc.active)native_adreno_clear_ubwc_surface(slot.anchorPhysical);slot.memory->complete();}',
             1,
         )
     nld_patched = nld_patched.replace(

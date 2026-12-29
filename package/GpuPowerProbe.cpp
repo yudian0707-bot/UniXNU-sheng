@@ -2577,11 +2577,75 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     flushBootLogNow();
     return kIOReturnSuccess;
 }
+#ifdef SHENG_TURNIP_GPU
+static int turnipBuildIfpcPwrup(void *buf, size_t cap, size_t *written) {
+    const int rc = sheng_gpu_ifpc_build_pwrup(rawRingRead, rawRingWrite, nullptr,
+                                              static_cast<uint8_t *>(buf), cap, written);
+    if (rc == 0) native_gpu_ifpc[9] = SHENG_A740_IFPC_REG_COUNT;
+    return rc;
+}
+static bool turnipGxLiveReady(void) {
+    return sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0;
+}
+static bool turnipIrqEnter(bool *ifpcOut) {
+    __atomic_fetch_add(&gIfpc.raw_readers, 1u, __ATOMIC_SEQ_CST);
+    const bool ifpc = __atomic_load_n(&gIfpc.active, __ATOMIC_SEQ_CST) != 0u;
+    if (ifpcOut) *ifpcOut = ifpc;
+    if (ifpc) {
+        rawReaderRelease();
+        if (ifpcKeepaliveAcquire() != 0) {
+            recordFaultIrqBlocked(0xdead0001u);
+            return false;
+        }
+        if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
+            (void)ifpcKeepaliveRelease();
+            recordFaultIrqBlocked(0xdead0002u);
+            return false;
+        }
+    } else if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) {
+        rawReaderRelease();
+        recordFaultIrqBlocked(0xdead0003u);
+        return false;
+    }
+    gBlockedIrqStreak = 0u;
+    return true;
+}
+static void turnipIrqExit(bool ifpc) {
+    if (ifpc) (void)ifpcKeepaliveRelease();
+    else rawReaderRelease();
+}
+static void turnipActivateIfpc(void) {
+    if (!ifpcFlag(kIfpcFlagWanted) || !gIfpc.lock || bootArg("gpu-perf", 0) == 1) return;
+    static const char kArgTurnipIfpcKeepalive[] GP_RO_CONST = "gpu-ifpc-load-keepalive";
+    ifpcSetFlag(kIfpcFlagLoadKeepalive, bootArg(kArgTurnipIfpcKeepalive, 1) != 0);
+    IOLockLock(gIfpc.lock);
+    if (!ifpcFlag(kIfpcFlagNoActivate) && !ifpcFlag(kIfpcFlagFailed)) {
+        ifpcKeepaliveClearIfIdle();
+        gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+        gmuWr(SHENG_GMU_REG_AO_AHB_FENCE_CTRL, 0u);
+        ifpcBarrier(nullptr);
+        __atomic_store_n(&gIfpc.active, 1u, __ATOMIC_SEQ_CST);
+        ifpcSetFlag(kIfpcFlagEnabled, true);
+        ifpcSetFlag(kIfpcFlagPaused, false);
+        native_gpu_ifpc[1] = 1u;
+        ifpcDrainRawReadersAndReleaseOob();
+    }
+    IOLockUnlock(gIfpc.lock);
+}
+#endif
 void gpuStart() {
 #ifdef SHENG_TURNIP_GPU
     if (bootArg("gpu-turnip", 0) == 1) {
         if (!gSmmuMap) {setRow(6, "T nosmmu"); return;}
+        if (ifpcFlag(kIfpcFlagWanted)) {
+            if (!gIfpc.lock) gIfpc.lock = IOLockAlloc();
+            if (!gIfpcDrainCall)
+                gIfpcDrainCall = thread_call_allocate_with_options(ifpcDrainFinish, nullptr,
+                                                                   THREAD_CALL_PRIORITY_KERNEL_HIGH,
+                                                                   THREAD_CALL_OPTIONS_ONCE);
+        }
         openCpAperture();
+        const bool turnipIfpc = ifpcFlag(kIfpcFlagWanted) && gIfpc.lock && gIfpcDrainCall;
         const ShengTurnipBoardOps ops{
             reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()),
             kSmmuWindow,
@@ -2598,6 +2662,14 @@ void gpuStart() {
             startGpuDcvs,
             &native_adreno_sqe_firmware_image_size ? native_adreno_sqe_firmware_image : nullptr,
             &native_adreno_sqe_firmware_image_size ? native_adreno_sqe_firmware_image_size : 0,
+            turnipIfpc,
+            turnipIfpc ? turnipBuildIfpcPwrup : nullptr,
+            turnipIfpc ? boardOobAcquire : nullptr,
+            turnipIfpc ? boardOobRelease : nullptr,
+            turnipGxLiveReady,
+            turnipIrqEnter,
+            turnipIrqExit,
+            turnipIfpc ? turnipActivateIfpc : nullptr,
         };
         if (sheng_turnip_gpu_start(&ops)) {
             __atomic_store_n(&gGpuUserPublished, 1u, __ATOMIC_RELEASE);
@@ -3485,8 +3557,7 @@ void gmuPrerequisites(const gpb_result &r) {
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) {
                 gVoteInputs.enable_acd = bootArg(kArgGpuAcd, 0) != 0 ? 1u : 0u;
-                const bool turnipWanted = bootArg("gpu-turnip", 0) == 1;
-                const bool ifpcWanted = !turnipWanted && (bootArg(kArgGpuIfpc, 0) != 0);
+                const bool ifpcWanted = (bootArg(kArgGpuIfpc, 0) != 0);
                 ifpcSetFlag(kIfpcFlagWanted, ifpcWanted);
                 gVoteInputs.enable_ifpc = ifpcWanted ? 1u : 0u;
                 native_gpu_ifpc[0] = ifpcWanted ? 1u : 0u;

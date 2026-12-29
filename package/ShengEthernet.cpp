@@ -643,6 +643,7 @@ bool ShengEthernet::start(IOService *provider)
     if (isAwdl) {
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
         interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
+        interface->setProperty("HiddenInterface", true); // keep awdl0 out of macOS network services
     } else {
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
