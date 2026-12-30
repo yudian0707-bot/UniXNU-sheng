@@ -84,8 +84,8 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb 
 // Match SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047 over KTZ8866 hardware exponential mode
 // BLED_MAP=0, 1.003040572^code): 0% slider stays dim-readable at DBV 100 (~1.355 nits) instead of turning BL_EN off.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-constexpr uint32_t kMinNits = 1, kMinMilliNits = 1355, kMinLevel = 100;
-constexpr uint32_t kMidNits = 114, kMaxNits = 500, kMaxLevel = 2047;
+constexpr uint32_t kMinNits [[maybe_unused]] = 1, kMinMilliNits = 1355, kMinLevel = 100;
+constexpr uint32_t kMidNits [[maybe_unused]] = 114, kMaxNits = 500, kMaxLevel = 2047;
 #else
 constexpr uint32_t kMinNits = 2;
 constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
