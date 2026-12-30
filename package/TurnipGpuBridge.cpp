@@ -368,7 +368,10 @@ int ringBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); return 0; }
 int ringGmuWrite32(void *, uint32_t dword, uint32_t value) { gOps.gmuWr(dword, value); return 0; }
 int ringFenceStatus(void *, int clear, uint32_t *status)
 {
-    if (clear) gOps.gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+    if (clear) {
+        gOps.gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     return gOps.gmuRd(SHENG_GMU_REG_AHB_FENCE_STATUS, status);
 }
 void ringDelayUs(void *, uint32_t us) { IODelay(us); }
@@ -1053,9 +1056,12 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         }
         if (needOob && oobHeld && gOps.oobRelease) gOps.oobRelease(nullptr);
     }
-    add("rings: cur=%u sw=%u fail=%u nudges=%u mroob=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
+    const A740RingWptrStats ws0 = gTurnipRings.ringAt(0).wptrStats();
+    add("rings: cur=%u sw=%u fail=%u nudges=%u sr=%u sc=%u r0w=(%u,%u,%u,%u) mroob=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
         gTurnipRings.current(), gTurnipRings.switching() ? 1u : 0u, gTurnipRings.failed() ? 1u : 0u,
-        gTurnipRings.nudgeCount(), gMultiRingOobHeld ? 1u : 0u, gTurnipRings.submitted(), gTurnipRings.retired(),
+        gTurnipRings.nudgeCount(), gTurnipRings.switchRetries(), gTurnipRings.staleStopClears(),
+        ws0.writes, ws0.dropped, ws0.retries, ws0.failures,
+        gMultiRingOobHeld ? 1u : 0u, gTurnipRings.submitted(), gTurnipRings.retired(),
         gTurnipRings.ringAt(0).lastSubmitted(), gTurnipRings.ringAt(0).completed(),
         gTurnipRings.ringAt(0).writeIndex(), gTurnipRings.ringAt(0).given(), gTurnipRings.ringAt(0).rptrShadow(),
         gTurnipRings.ringAt(1).lastSubmitted() & 0x3fffffffu, gTurnipRings.ringAt(1).completed() & 0x3fffffffu,
