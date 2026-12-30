@@ -787,6 +787,8 @@ void dpu9InitPccLock();
 void avrInit();
 void modeInitLock();
 #endif
+void modeLock();
+void modeUnlock();
 void dpu9ReplayPcc(Dpu9State &st);
 void avrOnPresent(Dpu9State &st, uint64_t nowAbs);
 void avrUnblock();
