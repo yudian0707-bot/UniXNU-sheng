@@ -929,18 +929,20 @@ int main() {
         sModeMock = &mock;
         sPreDcsSeen = 0u;
         sPostDcsSeen = 0u;
-        gHostHsDmaFn = [](const uint8_t *pkt, uint32_t bytes) -> bool {
+        gHostHsDmaFn = [](const uint8_t *pkt, uint32_t bytes, uint32_t scheduleLine) -> bool {
             assert(gHostMmioActive == 0u);
             assert(gDpu9HwLock && gDpu9HwLock->held);
             assert(bytes == 24u && pkt[4] == 0xffu && pkt[5] == 0x10u);
+            assert(scheduleLine == 16u + 2032u + 1u);
             if (pkt[12] == 0xfbu && pkt[20] == 0xb2u && pkt[21] == 0x80u) {
                 // Pre-kickoff DCS (60 -> 90/144) MUST run before DSI TIMING_DB/FLUSH are armed.
                 assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 0u && sModeMock->dsi[0][kDsiTimingFlushRaw] == 0u);
                 ++sPreDcsSeen;
             } else {
-                // Post-kickoff DCS (ianchb/sm8550-mainline 24889bca68) MUST run immediately after
-                // CTL_FLUSH kickoff while DSI TIMING_DB is still armed (1), before clearDsiTimingDb().
+                // Post-kickoff DCS (PR #18) MUST run while DSI TIMING_DB is still armed (1),
+                // with BOTH INTF_1 and INTF_2 flushed in CTL_INTF_FLUSH on DPU v9 Active CTL.
                 assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 1u);
+                assert(sModeMock->mdp[sm8550_dpu9::ctlBase(0u) + kCtlIntfFlush] == kCtlIntfFlushDsi);
                 ++sPostDcsSeen;
             }
             return true;

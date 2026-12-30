@@ -1249,7 +1249,7 @@ extern "C" uint32_t sheng_ext_underrun_count(void) {
     return st ? __atomic_load_n(&st->extUnderrunCount, __ATOMIC_ACQUIRE) : 0u;
 }
 
-extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes) {
+extern "C" bool sheng_display_send_hs_dma_scheduled(const uint8_t *packet, uint32_t bytes, uint32_t schedule_line) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !packet || !bytes || (bytes & 3u) || bytes > 1024u) return false;
     IOLockLock(st->lock);
@@ -1284,24 +1284,35 @@ extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes)
              sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE | SHENG_DSI_IRQ_VIDEO_DONE));
     }
 
-    if (rd32(st->dsi[0].va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_VID_BUSY) {
+    const bool vidBusy =
+        (rd32(st->dsi[0].va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_VID_BUSY) != 0u;
+    const bool useSchedule = vidBusy && schedule_line > 0u && schedule_line <= SHENG_DSI_DMA_SCHED_LINE_MASK;
+
+    if (vidBusy && !useSchedule) {
         for (unsigned wait = 0; wait < 400; ++wait) {
             if (rd32(st->dsi[0].va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL)) & SHENG_DSI_IRQ_VIDEO_DONE) {
                 break;
             }
             IODelay(50);
         }
-        // Match mainline dsi_wait4video_eng_busy() (dsi_host.c:1219): wait 2 ms after VIDEO_DONE
-        // to step cleanly past the vertical blanking / TIMING_FLUSH latch window before triggering HS DMA.
         IOSleep(2);
     }
 
     const uint32_t pa32 = static_cast<uint32_t>(st->dmaPa);
+    const uint32_t schedWord = SHENG_DSI_DMA_SCHED_ENABLE | (schedule_line & SHENG_DSI_DMA_SCHED_LINE_MASK);
     for (int i = 1; i >= 0; --i) {
         const uintptr_t va = st->dsi[i].va;
+        if (useSchedule) {
+            // Schedule HS command DMA at VFP line 1 (SM8550 DSI 6G v2.2+, PR #18) so panel
+            // 0xB2/0xB3 DCS lands inside the current frame's VBLANK on the exact same VSYNC as
+            // DSI TIMING_FLUSH and DPU CTL_FLUSH (eliminating the 1-frame horizontal DSC stripe).
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_SCHEDULE_CTRL), schedWord);
+        }
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE), pa32);
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), bytes);
+        __asm__ volatile("dsb sy" ::: "memory");
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA), 1u);
+        __asm__ volatile("dsb sy" ::: "memory");
     }
 
     bool done[2] = {false, false};
@@ -1322,6 +1333,9 @@ extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes)
 
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
+        if (useSchedule) {
+            wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_SCHEDULE_CTRL), 0u);
+        }
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), savedDma[i]);
         if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL)) != savedCtrl[i]) {
             wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), savedCtrl[i]);
@@ -1329,13 +1343,17 @@ extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes)
     }
     if (!(done[0] && done[1])) {
         ++st->audit.dcs_tx_fail;
-        IOLog("sheng disp: HS DCS batch (%u B) timeout dsi0=%u dsi1=%u\n",
-              bytes, done[0] ? 1u : 0u, done[1] ? 1u : 0u);
+        IOLog("sheng disp: HS DCS batch (%u B, sched=%u) timeout dsi0=%u dsi1=%u\n",
+              bytes, useSchedule ? schedule_line : 0u, done[0] ? 1u : 0u, done[1] ? 1u : 0u);
     } else {
         ++st->audit.dcs_tx_ok;
     }
     IOLockUnlock(st->lock);
     return done[0] && done[1];
+}
+
+extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes) {
+    return sheng_display_send_hs_dma_scheduled(packet, bytes, 0u);
 }
 
 extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) {

@@ -103,6 +103,7 @@ static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
 #define SHENG_DSI_XML_TRIG_DMA          0x08cu
 #define SHENG_DSI_XML_LANE_STATUS       0x0a4u
 #define SHENG_DSI_XML_LANE_CTRL         0x0a8u
+#define SHENG_DSI_XML_DMA_SCHEDULE_CTRL 0x0fcu // physical 0x0100 (DSI 6G v2.2+, dsi_ctrl_hw_2_2.c)
 #define SHENG_DSI_XML_INTR_CTRL         0x10cu
 #define SHENG_DSI_XML_RESET             0x114u
 #define SHENG_DSI_XML_CLK_CTRL          0x118u
@@ -126,6 +127,10 @@ static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
 #define SHENG_DSI_CMD_DMA_LOW_POWER     (1u << 26)
 #define SHENG_DSI_CMD_DMA_FROM_FB       (1u << 28)
 #define SHENG_DSI_CMD_DMA_BROADCAST_EN  (1u << 31)
+
+// DSI_DMA_SCHEDULE_CTRL bits (DSI 6G v2.2+, ianchb/sm8550-mainline PR #18).
+#define SHENG_DSI_DMA_SCHED_ENABLE      (1u << 28)
+#define SHENG_DSI_DMA_SCHED_LINE_MASK   0xffffu
 
 // DSI_INTR_CTRL bits (dsi.xml; odd bits are IRQ masks, even bits are W1C status).
 #define SHENG_DSI_IRQ_CMD_DMA_DONE      (1u << 0)
@@ -570,6 +575,7 @@ int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak
 void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
 uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
 bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes);
+bool sheng_display_send_hs_dma_scheduled(const uint8_t *packet, uint32_t bytes, uint32_t schedule_line);
 void sheng_dpu9_post_wake_resync(void);
 
 #ifdef __cplusplus

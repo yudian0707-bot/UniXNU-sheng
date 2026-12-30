@@ -73,7 +73,7 @@ void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 extern "C" {
 bool sheng_display_standby_mmio_ready(void);
 bool sheng_dpu_vblank_avr_kick(void);
-bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes);
+bool sheng_display_send_hs_dma_scheduled(const uint8_t *packet, uint32_t bytes, uint32_t schedule_line);
 }
 #endif
 
@@ -278,7 +278,6 @@ constexpr uint32_t kIntfAvrControl      = 0x270u;
 constexpr uint32_t kIntfAvrMode         = 0x274u;
 constexpr uint32_t kIntfAvrVtotal       = 0x27cu;
 constexpr uint32_t kCtlIntfFlush        = 0x110u;
-constexpr uint32_t kCtlIntfMaster       = 0x134u;
 constexpr uint32_t kCtlIntfFlushDsi     = (1u << 1) | (1u << 2);
 constexpr uint32_t kCtlFlushIntf        = 1u << 31;
 constexpr uint32_t kDsiVidCfg0Raw       = 0x010u; // dsi.xml 0x00c + 4 (DSI 6G v2.7 shift)
@@ -4221,7 +4220,9 @@ void modeLock() { if (gMode.lock) IOLockLock(gMode.lock); }
 void modeUnlock() { if (gMode.lock) IOLockUnlock(gMode.lock); }
 void modeSleepMs(unsigned ms) { IOSleep(ms); }
 void modeDelayUs(unsigned us) { IODelay(us); }
-bool modeSendHsDma(const uint8_t *pkt, uint32_t bytes) { return sheng_display_send_hs_dma(pkt, bytes); }
+bool modeSendHsDma(const uint8_t *pkt, uint32_t bytes, uint32_t scheduleLine) {
+    return sheng_display_send_hs_dma_scheduled(pkt, bytes, scheduleLine);
+}
 uint32_t modeElapsedMs(uint64_t startAbs) {
     uint64_t ns = 0u;
     const uint64_t now = mach_absolute_time();
@@ -4232,9 +4233,11 @@ uint32_t modeElapsedMs(uint64_t startAbs) {
 void modeLock() {}
 void modeUnlock() {}
 void modeSleepMs(unsigned) {}
-using HostHsDmaFn = bool (*)(const uint8_t *pkt, uint32_t bytes);
+using HostHsDmaFn = bool (*)(const uint8_t *pkt, uint32_t bytes, uint32_t scheduleLine);
 static HostHsDmaFn gHostHsDmaFn = nullptr;
-bool modeSendHsDma(const uint8_t *pkt, uint32_t bytes) { return !gHostHsDmaFn || gHostHsDmaFn(pkt, bytes); }
+bool modeSendHsDma(const uint8_t *pkt, uint32_t bytes, uint32_t scheduleLine) {
+    return !gHostHsDmaFn || gHostHsDmaFn(pkt, bytes, scheduleLine);
+}
 uint32_t modeElapsedMs(uint64_t) { return 0u; }
 #endif
 
@@ -4430,7 +4433,7 @@ bool waitActiveScanoutWindow(Dpu9State &st, const ModeBaseline &base) {
     // TIMING_DB/TIMING_FLUSH and DPU INTF1/2 CTL_FLUSH always commit within the same frame.
     const uint32_t hi = base.bootVstartLines + base.bootVactiveLines / 2u;
 #ifndef SHENG_DPU9_HOST_TEST
-    for (unsigned i = 0u; i < 60u; ++i) {
+    for (unsigned i = 0u; i < 80u; ++i) {
         const uint32_t ln = st.io.rdMdp(st.io.cookie, kShengIntf1Base + kIntfLineCount);
         if (ln > lo && ln < hi) return true;
         modeDelayUs(500u);
@@ -4547,7 +4550,11 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         return -3;
     }
 
-    // NT36532E seamless pre-kickoff sequence (ianchb/sm8550-mainline 24889bca68):
+    // VFP line 1 for SM8550 DSI 6G v2.2+ hardware command scheduling (REG_DSI_DMA_SCHEDULE_CTRL,
+    // ianchb/sm8550-mainline PR #18): (vpw + vbp) + vactive + 1 = bootVstartLines + bootVactiveLines + 1.
+    const uint32_t vfpLine = gMode.base.bootVstartLines + gMode.base.bootVactiveLines + 1u;
+
+    // NT36532E seamless pre-kickoff sequence (ianchb/sm8550-mainline 24889bca68 + PR #18):
     // required only when leaving 60 Hz to a mode other than 120 Hz. Send it BEFORE arming
     // DSI TIMING_DB/TIMING_FLUSH so the DSI host cannot latch new timing a frame ahead of INTF.
     if (oldHz == 60u && newHz != 120u) {
@@ -4557,9 +4564,9 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         packDcs2LongLocal(0xffu, 0x10u, false, preBatch + 0);
         packDcs2LongLocal(0xfbu, 0x01u, false, preBatch + 8);
         packDcs2LongLocal(0xb2u, 0x80u, true,  preBatch + 16);
-        // Release DpuMmioGuard before taking StandbyState::lock inside sheng_display_send_hs_dma().
+        // Release DpuMmioGuard before taking StandbyState::lock inside sheng_display_send_hs_dma_scheduled().
         mmio.release();
-        if (modeSendHsDma(preBatch, sizeof(preBatch))) {
+        if (modeSendHsDma(preBatch, sizeof(preBatch), vfpLine)) {
             ++gMode.dcsOk;
         } else {
             ++gMode.dcsFail;
@@ -4578,9 +4585,9 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         (void)waitActiveScanoutWindow(st, gMode.base);
         writeDsiTiming(st, newRegs);
         writeIntfTiming(st, newRegs, gMode.base.bootProgFetchEn);
-        const uint32_t intfMaster = st.io.rdMdp(st.io.cookie, ctl0 + kCtlIntfMaster);
-        const uint32_t intfFlushMask = (intfMaster & (1u << 1)) ? (1u << 1) : kCtlIntfFlushDsi;
-        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, intfFlushMask);
+        // DPU >= 5 Active CTL (PR #18): flush BOTH master INTF_1 and slave INTF_2 in CTL_INTF_FLUSH
+        // while keeping a single CTL_FLUSH kickoff so left and right bonded links latch together.
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
         st.io.barrier(st.io.cookie);
         st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
         st.io.barrier(st.io.cookie);
@@ -4591,24 +4598,22 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         (void)waitActiveScanoutWindow(st, gMode.base);
         writeDsiTiming(st, newRegs);
         writeIntfTiming(st, newRegs, gMode.base.bootProgFetchEn);
-        const uint32_t intfMaster = st.io.rdMdp(st.io.cookie, ctl0 + kCtlIntfMaster);
-        const uint32_t intfFlushMask = (intfMaster & (1u << 1)) ? (1u << 1) : kCtlIntfFlushDsi;
-        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, intfFlushMask);
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
         st.io.barrier(st.io.cookie);
         st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
         st.io.barrier(st.io.cookie);
         mmio.release();
     }
 
-    // NT36532E seamless post-kickoff frame-rate control batch (ianchb/sm8550-mainline 24889bca68):
-    // MUST be issued IMMEDIATELY after CTL_FLUSH kickoff while DSI TIMING_DB is still armed
-    // (NOT after waiting past VSync and disabling TIMING_DB), so B2/B3 lands on the exact
-    // frame boundary where DSI0/1 and INTF1/2 latch the new HFP/VFP timing.
+    // NT36532E seamless post-kickoff frame-rate control batch (PR #18):
+    // Schedule via REG_DSI_DMA_SCHEDULE_CTRL at VFP line 1 while DSI TIMING_DB is armed, so
+    // panel 0xB2/0xB3, DSI0/1 timing double-buffer, and DPU INTF1/2 CTL_FLUSH all commit on the
+    // exact same VSYNC boundary with zero cross-HFP horizontal DSC stripe.
     uint8_t postBatch[24];
     packDcs2LongLocal(0xffu, 0x10u, false, postBatch + 0);
     packDcs2LongLocal(0xb2u, newRegs.b2, false, postBatch + 8);
     packDcs2LongLocal(0xb3u, newRegs.b3, true,  postBatch + 16);
-    if (modeSendHsDma(postBatch, sizeof(postBatch))) {
+    if (modeSendHsDma(postBatch, sizeof(postBatch), vfpLine)) {
         ++gMode.dcsOk;
     } else {
         ++gMode.dcsFail;
@@ -4629,9 +4634,7 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         // Fail-closed rollback: restore previous DSI & INTF timing words and panel B2/B3.
         writeDsiTiming(st, oldRegs);
         writeIntfTiming(st, oldRegs, gMode.base.bootProgFetchEn);
-        const uint32_t intfMaster = st.io.rdMdp(st.io.cookie, ctl0 + kCtlIntfMaster);
-        const uint32_t intfFlushMask = (intfMaster & (1u << 1)) ? (1u << 1) : kCtlIntfFlushDsi;
-        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, intfFlushMask);
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
         st.io.barrier(st.io.cookie);
         st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
         st.io.barrier(st.io.cookie);
@@ -4640,7 +4643,7 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         packDcs2LongLocal(0xffu, 0x10u, false, rollbackBatch + 0);
         packDcs2LongLocal(0xb2u, oldRegs.b2, false, rollbackBatch + 8);
         packDcs2LongLocal(0xb3u, oldRegs.b3, true,  rollbackBatch + 16);
-        (void)modeSendHsDma(rollbackBatch, sizeof(rollbackBatch));
+        (void)modeSendHsDma(rollbackBatch, sizeof(rollbackBatch), vfpLine);
         DpuMmioGuard rbMmio;
         if (rbMmio.entered() && avrMmioReady()) {
             modeSleepMs(2u);
