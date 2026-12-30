@@ -315,6 +315,7 @@ IOReturn powerAcquire(void *)
 }
 bool multiRingBusy()
 {
+    if (gTurnipRings.singleRing()) return false;
     if (gTurnipRings.current() != GpuRings::Desktop || gTurnipRings.switching()) return true;
     for (unsigned r = 1u; r < GpuRings::Count; ++r) {
         const A740Ring &ring = gTurnipRings.ringAt(r);
@@ -691,13 +692,17 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
     bufs[A740BufferSmmuInfo] = {kSmmuInfoIova, GpuPageSize, gSmmuInfoMem.mapping()};
     bufs[A740BufferPostamble] = {kPostambleIova, GpuPageSize, gPostambleMem.mapping()};
 
+    unsigned turnipPreempt = 0u;
+    (void)PE_parse_boot_argn("gpu-turnip-preempt", &turnipPreempt, sizeof(turnipPreempt));
+    const bool singleRing = (turnipPreempt == 0u);
     const A740RingIo rio{
         nullptr, ringWrite32, ringRead32, ringBarrier,
         nullptr, ringGmuWrite32,
         nullptr, ringFenceStatus,
         ringDelayUs,
         nullptr, gOps.keepaliveAcquire, gOps.keepaliveRelease,
-        nullptr, nullptr
+        nullptr, nullptr,
+        singleRing
     };
     const uint64_t ttbr0 = (uint64_t(kGpuAsid) << 48) | gSmmuRoot;
     status = gTurnipRings.attach(rio, bufs, ttbr0);
@@ -1057,7 +1062,8 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         if (needOob && oobHeld && gOps.oobRelease) gOps.oobRelease(nullptr);
     }
     const A740RingWptrStats ws0 = gTurnipRings.ringAt(0).wptrStats();
-    add("rings: cur=%u sw=%u fail=%u nudges=%u sr=%u sc=%u r0w=(%u,%u,%u,%u) mroob=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
+    add("rings: mode=%s cur=%u sw=%u fail=%u nudges=%u sr=%u sc=%u r0w=(%u,%u,%u,%u) mroob=%u sub=%#x ret=%#x | r0=%u/%u(n%u,g%u,s%u) r1=%u/%u r2=%u/%u r3=%u/%u\n",
+        gTurnipRings.singleRing() ? "1r" : "4r",
         gTurnipRings.current(), gTurnipRings.switching() ? 1u : 0u, gTurnipRings.failed() ? 1u : 0u,
         gTurnipRings.nudgeCount(), gTurnipRings.switchRetries(), gTurnipRings.staleStopClears(),
         ws0.writes, ws0.dropped, ws0.retries, ws0.failures,
