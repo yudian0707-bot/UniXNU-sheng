@@ -911,6 +911,65 @@ int main() {
     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
     assert(ops->setRefreshRate(ops->context, 120u) && ops->getRefreshRate(ops->context) == 120u);
     assert(!ops->setRefreshRate(ops->context, 75u));
+    {
+        // Exercise dpu9SwitchRefreshLocked() atomicity, lock/MMIO ordering, and 60->90 pre-kickoff ordering.
+        const uint32_t htot = 800u, vtot = 2074u;
+        mock.mdp[kShengIntf1Base + kIntfHsyncCtl] = (htot << 16) | 8u;
+        mock.mdp[kShengIntf2Base + kIntfHsyncCtl] = (htot << 16) | 8u;
+        mock.mdp[kShengIntf1Base + kIntfVsyncPeriodF0] = vtot * htot;
+        mock.mdp[kShengIntf2Base + kIntfVsyncPeriodF0] = vtot * htot;
+        mock.mdp[kShengIntf1Base + kIntfVsyncWidthF0] = 2u * htot;
+        mock.mdp[kShengIntf1Base + kIntfDispVStartF0] = 16u * htot;
+        mock.mdp[kShengIntf1Base + kIntfDispVEndF0] = (16u + 2032u) * htot - 1u;
+        mock.mdp[kShengIntf1Base + kIntfLineCount] = 200u;
+        mock.autoClearIntfFlush = true;
+
+        static MockRegs *sModeMock = nullptr;
+        static unsigned sPreDcsSeen = 0u, sPostDcsSeen = 0u;
+        sModeMock = &mock;
+        sPreDcsSeen = 0u;
+        sPostDcsSeen = 0u;
+        gHostHsDmaFn = [](const uint8_t *pkt, uint32_t bytes) -> bool {
+            assert(gHostMmioActive == 0u);
+            assert(gDpu9HwLock && gDpu9HwLock->held);
+            assert(bytes == 24u && pkt[4] == 0xffu && pkt[5] == 0x10u);
+            if (pkt[12] == 0xfbu && pkt[20] == 0xb2u && pkt[21] == 0x80u) {
+                // Pre-kickoff DCS (60 -> 90/144) MUST run before DSI TIMING_DB/FLUSH are armed.
+                assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 0u && sModeMock->dsi[0][kDsiTimingFlushRaw] == 0u);
+                ++sPreDcsSeen;
+            } else {
+                // Post-kickoff DCS runs after DSI TIMING_DB/FLUSH have already been cleared.
+                assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 0u && sModeMock->dsi[0][kDsiTimingFlushRaw] == 0u);
+                ++sPostDcsSeen;
+            }
+            return true;
+        };
+
+        // Pending SSPP CTL_FLUSH bit must block mode switch fail-closed (-3) and leave locks balanced.
+        mock.mdp[kCtlFlushOff] = 0x3u;
+        assert(native_dpu9_set_refresh_hz(60u) == -3);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u && gDpu9.refreshHz == 120u);
+        mock.mdp[kCtlFlushOff] = 0u;
+
+        // 120 -> 60 -> 90 (pre-kickoff + post-kickoff) -> 144 -> 120.
+        assert(native_dpu9_set_refresh_hz(60u) == 0 && gDpu9.refreshHz == 60u && sPreDcsSeen == 0u && sPostDcsSeen == 1u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        assert(native_dpu9_set_refresh_hz(90u) == 0 && gDpu9.refreshHz == 90u && sPreDcsSeen == 1u && sPostDcsSeen == 2u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        assert(native_dpu9_set_refresh_hz(144u) == 0 && gDpu9.refreshHz == 144u && sPreDcsSeen == 1u && sPostDcsSeen == 3u);
+
+        // Unlatched kCtlFlushIntf triggers fail-closed rollback (-4) and preserves refreshHz.
+        mock.autoClearIntfFlush = false;
+        assert(native_dpu9_set_refresh_hz(120u) == -4 && gDpu9.refreshHz == 144u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        mock.mdp[kCtlFlushOff] = 0u;
+        mock.autoClearIntfFlush = true;
+
+        assert(native_dpu9_set_refresh_hz(120u) == 0 && gDpu9.refreshHz == 120u && sPostDcsSeen == 4u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        gHostHsDmaFn = nullptr;
+        mock.autoClearIntfFlush = false;
+    }
     const uint8_t dcs[2] = {0x51u, 0xffu};
     assert(ops->scheduleVfpDcs(ops->context, dcs, sizeof(dcs), 0u));
     const uint32_t wantSched = (1u << 28) | (kNt36532eVpw + kNt36532eVbp + 2032u + 1u);

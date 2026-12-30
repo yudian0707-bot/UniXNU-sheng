@@ -641,10 +641,12 @@ jobs:
                   print(f'CDHash {macho.name}: {h}')
                   cdhashes.append(h)
 
-              # Include sheng-osk (v1.0.1 eb92e70e) and ShengTouchKeyboard.app CDHashes for AMFI trustcache.
+              # Include sheng-osk (v1.0.1 + v1.1.0 unified/split) and ShengTouchKeyboard.app CDHashes for AMFI trustcache.
               cdhashes.extend([
                   'f0096531a3b9ec9636c642cf365eb11f5b4e84dc',
                   'e16d040470ba91ee484b6ece842f0070055e9ab4',
+                  'd12acac1d9dc58da22c296e3bf9277d69bfdc5b7',
+                  'b6cc0575f0effdde21f9be54f79adeab14b3db3e',
               ])
 
               subprocess.run(
