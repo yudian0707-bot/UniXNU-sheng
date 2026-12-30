@@ -4,11 +4,11 @@
 
 [companion.unixnu]
 repository = "UniXNU/UniXNU"
-commit = "8d507acef18c003e276199af3a72edecf27fa881"
+commit = "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
 
 [companion.nativemetal]
 repository = "UniXNU/NativeMetal"
-commit = "46e522aa14d1ee44737b507b442fb0204e431352"
+commit = "2ff51c48d99817a3ae586108388e8a3af4cd219b"
 
 [companion.uefi]
 repository = "UniXNU/uefi-sheng"
@@ -16,4 +16,4 @@ commit = "f8cd5789f33614fabee0901fbb512b050efbaa58"
 
 [companion.turnipmetal]
 repository = "yudian0707-bot/TurnipMetal"
-commit = "204dc0f8ef156115ba4cf0a8ff84ce5c19d7eef9"
+commit = "3f4c79d1b9b7ac7c5cc5fd5d875ad30bc3485452"
