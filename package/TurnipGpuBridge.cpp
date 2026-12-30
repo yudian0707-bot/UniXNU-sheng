@@ -394,7 +394,12 @@ bool waitDesktopFence(uint32_t target, unsigned timeoutMs)
 
 void turnipRetireWork(thread_call_param_t, thread_call_param_t)
 {
-    gTurnipDevice.retired();
+    if (powerAcquire(nullptr) == kIOReturnSuccess) {
+        gTurnipDevice.retired();
+        powerRelease(nullptr);
+    } else {
+        gTurnipDevice.retired();
+    }
     releaseMultiRingOobIfIdle();
 }
 
@@ -688,7 +693,7 @@ bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops)
         nullptr, ringGmuWrite32,
         nullptr, ringFenceStatus,
         ringDelayUs,
-        nullptr, nullptr, nullptr,
+        nullptr, gOps.keepaliveAcquire, gOps.keepaliveRelease,
         nullptr, nullptr
     };
     const uint64_t ttbr0 = (uint64_t(kGpuAsid) << 48) | gSmmuRoot;
@@ -1030,7 +1035,9 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
                 gOps.gpuRd(kRegCpIntStatus), gOps.gpuRd(kRegCpProtectStatus),
                 gOps.gpuRd(A740_CP_SCRATCH_REG2), gOps.gpuRd(A740_CP_CONTEXT_SWITCH_CNTL),
                 sqePc, sqeOp, bvSqePc, bvSqeOp);
-            add("br: rptr=%#x wptr=%#x ib1=%#llx/%u ib2=%#llx/%u roq=%#x/%#x m0=(%u,%u,%u,%u)\n",
+            const uint64_t rbBase = (uint64_t(gOps.gpuRd(A740_CP_RB_BASE + 1u)) << 32) | gOps.gpuRd(A740_CP_RB_BASE);
+            add("br: rbase=%#llx rptr=%#x wptr=%#x ib1=%#llx/%u ib2=%#llx/%u roq=%#x/%#x m0=(%u,%u,%u,%u)\n",
+                static_cast<unsigned long long>(rbBase),
                 curRptr, gOps.gpuRd(A740_CP_RB_WPTR),
                 static_cast<unsigned long long>(ib1Addr), gOps.gpuRd(kRegCpIb1Rem),
                 static_cast<unsigned long long>(ib2Addr), gOps.gpuRd(kRegCpIb2Rem),

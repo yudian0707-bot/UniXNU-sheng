@@ -520,7 +520,6 @@ if paired:
         '                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",prefTimings) &&\n'
         '                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&\n'
         '                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
-        '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&\n'
         '                 setProperty("IOMFBDisableFlip",kOSBooleanTrue);\n'
         '        } while(false);\n'
         '        OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);\n'

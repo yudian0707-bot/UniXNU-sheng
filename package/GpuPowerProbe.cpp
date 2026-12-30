@@ -2614,6 +2614,12 @@ static void turnipIrqExit(bool ifpc) {
     if (ifpc) (void)ifpcKeepaliveRelease();
     else rawReaderRelease();
 }
+static bool turnipKeepaliveAcquire(void *) {
+    return ifpcKeepaliveAcquire() == 0;
+}
+static void turnipKeepaliveRelease(void *) {
+    (void)ifpcKeepaliveRelease();
+}
 static void turnipActivateIfpc(void) {
     if (!ifpcFlag(kIfpcFlagWanted) || !gIfpc.lock || bootArg("gpu-perf", 0) == 1) return;
     static const char kArgTurnipIfpcKeepalive[] GP_RO_CONST = "gpu-ifpc-load-keepalive";
@@ -2670,6 +2676,8 @@ void gpuStart() {
             turnipIrqEnter,
             turnipIrqExit,
             turnipIfpc ? turnipActivateIfpc : nullptr,
+            turnipIfpc ? turnipKeepaliveAcquire : nullptr,
+            turnipIfpc ? turnipKeepaliveRelease : nullptr,
         };
         if (sheng_turnip_gpu_start(&ops)) {
             __atomic_store_n(&gGpuUserPublished, 1u, __ATOMIC_RELEASE);

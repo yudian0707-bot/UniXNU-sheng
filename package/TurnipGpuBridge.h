@@ -32,6 +32,8 @@ struct ShengTurnipBoardOps {
     bool (*irqEnter)(bool *ifpcOut);
     void (*irqExit)(bool ifpc);
     void (*activateIfpc)(void);
+    bool (*keepaliveAcquire)(void *cookie);
+    void (*keepaliveRelease)(void *cookie);
 };
 
 bool sheng_turnip_gpu_start(const ShengTurnipBoardOps *ops);
