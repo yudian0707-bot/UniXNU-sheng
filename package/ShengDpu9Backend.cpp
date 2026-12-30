@@ -278,6 +278,7 @@ constexpr uint32_t kIntfAvrControl      = 0x270u;
 constexpr uint32_t kIntfAvrMode         = 0x274u;
 constexpr uint32_t kIntfAvrVtotal       = 0x27cu;
 constexpr uint32_t kCtlIntfFlush        = 0x110u;
+constexpr uint32_t kCtlIntfMaster       = 0x134u;
 constexpr uint32_t kCtlIntfFlushDsi     = (1u << 1) | (1u << 2);
 constexpr uint32_t kCtlFlushIntf        = 1u << 31;
 constexpr uint32_t kDsiVidCfg0Raw       = 0x010u; // dsi.xml 0x00c + 4 (DSI 6G v2.7 shift)
@@ -4400,7 +4401,6 @@ void writeDsiTiming(Dpu9State &st, const ModeRegs &r) {
 
 void clearDsiTimingDb(Dpu9State &st) {
     for (unsigned d = 0u; d < 2u; ++d) {
-        st.io.wrDsi(st.io.cookie, d, kDsiTimingFlushRaw, 0u);
         st.io.wrDsi(st.io.cookie, d, kDsiTimingDbRaw, 0u);
     }
     st.io.barrier(st.io.cookie);
@@ -4575,34 +4575,15 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
             return -1;
         }
         (void)waitNextFrame(st, fcBefore);
-        // Re-wait for active scanout and atomically stage + kickoff within the same frame.
         (void)waitActiveScanoutWindow(st, gMode.base);
         writeDsiTiming(st, newRegs);
         writeIntfTiming(st, newRegs, gMode.base.bootProgFetchEn);
-        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
+        const uint32_t intfMaster = st.io.rdMdp(st.io.cookie, ctl0 + kCtlIntfMaster);
+        const uint32_t intfFlushMask = (intfMaster & (1u << 1)) ? (1u << 1) : kCtlIntfFlushDsi;
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, intfFlushMask);
         st.io.barrier(st.io.cookie);
         st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
         st.io.barrier(st.io.cookie);
-
-        if (!waitCtlFlushClear(st, kCtlFlushIntf)) {
-            writeDsiTiming(st, oldRegs);
-            writeIntfTiming(st, oldRegs, gMode.base.bootProgFetchEn);
-            st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
-            st.io.barrier(st.io.cookie);
-            st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
-            st.io.barrier(st.io.cookie);
-            modeSleepMs(2u);
-            clearDsiTimingDb(st);
-            postPreMmio.release();
-            gMode.lastErr = -4;
-            modeSyncDiagLocked(st);
-            restoreAvrHz = oldHz;
-            hwUnlock();
-            if (restoreAvrHz == 120u) avrUnblock();
-            return -4;
-        }
-        modeSleepMs(2u);
-        clearDsiTimingDb(st);
         postPreMmio.release();
     } else {
         // Wait for the first half of active scanout BEFORE arming DSI TIMING_FLUSH and INTF,
@@ -4610,35 +4591,19 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
         (void)waitActiveScanoutWindow(st, gMode.base);
         writeDsiTiming(st, newRegs);
         writeIntfTiming(st, newRegs, gMode.base.bootProgFetchEn);
-        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
+        const uint32_t intfMaster = st.io.rdMdp(st.io.cookie, ctl0 + kCtlIntfMaster);
+        const uint32_t intfFlushMask = (intfMaster & (1u << 1)) ? (1u << 1) : kCtlIntfFlushDsi;
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, intfFlushMask);
         st.io.barrier(st.io.cookie);
         st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
         st.io.barrier(st.io.cookie);
-
-        if (!waitCtlFlushClear(st, kCtlFlushIntf)) {
-            // Fail-closed rollback: restore previous DSI & INTF timing words.
-            writeDsiTiming(st, oldRegs);
-            writeIntfTiming(st, oldRegs, gMode.base.bootProgFetchEn);
-            st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, kCtlIntfFlushDsi);
-            st.io.barrier(st.io.cookie);
-            st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
-            st.io.barrier(st.io.cookie);
-            modeSleepMs(2u);
-            clearDsiTimingDb(st);
-            mmio.release();
-            gMode.lastErr = -4;
-            modeSyncDiagLocked(st);
-            restoreAvrHz = oldHz;
-            hwUnlock();
-            if (restoreAvrHz == 120u) avrUnblock();
-            return -4;
-        }
-        modeSleepMs(2u);
-        clearDsiTimingDb(st);
         mmio.release();
     }
 
-    // NT36532E seamless post-kickoff frame-rate control batch (outside DpuMmioGuard).
+    // NT36532E seamless post-kickoff frame-rate control batch (ianchb/sm8550-mainline 24889bca68):
+    // MUST be issued IMMEDIATELY after CTL_FLUSH kickoff while DSI TIMING_DB is still armed
+    // (NOT after waiting past VSync and disabling TIMING_DB), so B2/B3 lands on the exact
+    // frame boundary where DSI0/1 and INTF1/2 latch the new HFP/VFP timing.
     uint8_t postBatch[24];
     packDcs2LongLocal(0xffu, 0x10u, false, postBatch + 0);
     packDcs2LongLocal(0xb2u, newRegs.b2, false, postBatch + 8);
@@ -4648,6 +4613,50 @@ int dpu9SwitchRefreshLocked(Dpu9State &st, uint32_t newHz) {
     } else {
         ++gMode.dcsFail;
     }
+
+    // Complete seamless transaction: verify CTL_FLUSH latched, wait 2 ms, then clear DSI TIMING_DB.
+    DpuMmioGuard finishMmio;
+    if (!finishMmio.entered() || !avrMmioReady()) {
+        finishMmio.release();
+        gMode.lastErr = -1;
+        modeSyncDiagLocked(st);
+        restoreAvrHz = oldHz;
+        hwUnlock();
+        if (restoreAvrHz == 120u) avrUnblock();
+        return -1;
+    }
+    if (!waitCtlFlushClear(st, kCtlFlushIntf)) {
+        // Fail-closed rollback: restore previous DSI & INTF timing words and panel B2/B3.
+        writeDsiTiming(st, oldRegs);
+        writeIntfTiming(st, oldRegs, gMode.base.bootProgFetchEn);
+        const uint32_t intfMaster = st.io.rdMdp(st.io.cookie, ctl0 + kCtlIntfMaster);
+        const uint32_t intfFlushMask = (intfMaster & (1u << 1)) ? (1u << 1) : kCtlIntfFlushDsi;
+        st.io.wrMdp(st.io.cookie, ctl0 + kCtlIntfFlush, intfFlushMask);
+        st.io.barrier(st.io.cookie);
+        st.io.wrMdp(st.io.cookie, ctl0 + sm8550_dpu9::kCtlFlush, kCtlFlushIntf);
+        st.io.barrier(st.io.cookie);
+        finishMmio.release();
+        uint8_t rollbackBatch[24];
+        packDcs2LongLocal(0xffu, 0x10u, false, rollbackBatch + 0);
+        packDcs2LongLocal(0xb2u, oldRegs.b2, false, rollbackBatch + 8);
+        packDcs2LongLocal(0xb3u, oldRegs.b3, true,  rollbackBatch + 16);
+        (void)modeSendHsDma(rollbackBatch, sizeof(rollbackBatch));
+        DpuMmioGuard rbMmio;
+        if (rbMmio.entered() && avrMmioReady()) {
+            modeSleepMs(2u);
+            clearDsiTimingDb(st);
+        }
+        rbMmio.release();
+        gMode.lastErr = -4;
+        modeSyncDiagLocked(st);
+        restoreAvrHz = oldHz;
+        hwUnlock();
+        if (restoreAvrHz == 120u) avrUnblock();
+        return -4;
+    }
+    modeSleepMs(2u);
+    clearDsiTimingDb(st);
+    finishMmio.release();
 
     st.refreshHz = newHz;
     ++gMode.switches;

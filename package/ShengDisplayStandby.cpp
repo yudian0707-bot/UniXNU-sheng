@@ -1291,6 +1291,9 @@ extern "C" bool sheng_display_send_hs_dma(const uint8_t *packet, uint32_t bytes)
             }
             IODelay(50);
         }
+        // Match mainline dsi_wait4video_eng_busy() (dsi_host.c:1219): wait 2 ms after VIDEO_DONE
+        // to step cleanly past the vertical blanking / TIMING_FLUSH latch window before triggering HS DMA.
+        IOSleep(2);
     }
 
     const uint32_t pa32 = static_cast<uint32_t>(st->dmaPa);

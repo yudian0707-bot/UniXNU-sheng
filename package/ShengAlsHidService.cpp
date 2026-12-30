@@ -66,6 +66,7 @@ class ShengAlsHidService : public IOHIDEventService {
     uint32_t pendingG = 0u;
     uint32_t pendingB = 0u;
     uint32_t lastLux = 0u;
+    uint32_t lastMlux = 0u;
     bool pendingValid = false;
     bool pendingHasColor = false;
     bool hasSample = false;
@@ -78,16 +79,22 @@ class ShengAlsHidService : public IOHIDEventService {
         return ns / NSEC_PER_MSEC;
     }
 
-    static IOHIDEvent *makeEvent(uint32_t lux, bool useColor, const ShengAlsColorSample &cs) {
+    static IOHIDEvent *makeEvent(uint32_t lux, uint32_t mlux, bool useColor, const ShengAlsColorSample &cs) {
         const uint64_t now = mach_absolute_time();
-        if (useColor && cs.valid) {
+        if (useColor) {
+            const double illum = cs.valid ? cs.lux : (static_cast<double>(mlux) / 1000.0);
+            const double x = cs.valid ? cs.xyz[0] : 0.0;
+            const double y = cs.valid ? cs.xyz[1] : 0.0;
+            const double z = cs.valid ? cs.xyz[2] : 0.0;
             IOHIDEvent *ev = sheng_iohid_als_color_event(
-                now, lux, kShengHidColorSpaceXYZ, cs.xyz[0], cs.xyz[1], cs.xyz[2], 0u);
+                now, lux, kShengHidColorSpaceXYZ, x, y, z, 0u);
             if (ev) {
-                sheng_iohid_event_set_double(ev, kShengHidFieldAlsColorTemp, cs.cct, 0u);
-                sheng_iohid_event_set_double(ev, kShengHidFieldAlsIlluminance, cs.lux, 0u);
+                if (cs.valid) {
+                    sheng_iohid_event_set_double(ev, kShengHidFieldAlsColorTemp, cs.cct, 0u);
+                }
+                sheng_iohid_event_set_double(ev, kShengHidFieldAlsIlluminance, illum, 0u);
+                return ev;
             }
-            return ev;
         }
         return IOHIDEvent::ambientLightSensorEvent(now, lux, 0u, 0u, 0u, 0u, 0u);
     }
@@ -139,9 +146,13 @@ class ShengAlsHidService : public IOHIDEventService {
         bool emit = false;
         IOLockLock(stateLock);
         lastLux = lux;
+        lastMlux = mlux;
         hasSample = true;
         if (cs.valid) {
             lastColor = cs;
+        } else {
+            lastColor = {};
+            lastColor.lux = static_cast<double>(mlux) / 1000.0;
         }
         emit = sheng_als_hid_filter_accept(&filter, lux, ms) != 0;
         if (cs.valid && (!hasEmittedColor || sheng_als_double_abs(cs.cct - lastEmittedCct) >= kShengAlsCctDeltaK)) {
@@ -175,7 +186,8 @@ class ShengAlsHidService : public IOHIDEventService {
         if (!emit) return;
 
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
-        IOHIDEvent *event = makeEvent(lux, colorEnabled, cs);
+        setProperty("CurrentLuxValue", static_cast<unsigned long long>(lux), 32);
+        IOHIDEvent *event = makeEvent(lux, mlux, colorEnabled, cs);
         if (event) {
             dispatchEvent(event, 0u);
             event->release();
@@ -301,12 +313,13 @@ public:
         IOLockLock(stateLock);
         const bool ok = hasSample;
         const uint32_t lux = lastLux;
+        const uint32_t mlux = lastMlux;
         const ShengAlsColorSample cs = lastColor;
         const bool useColor = colorEnabled;
         IOLockUnlock(stateLock);
         if (!ok) return nullptr;
         native_als_hid_stats[3] = native_als_hid_stats[3] + 1;
-        return makeEvent(lux, useColor, cs);
+        return makeEvent(lux, mlux, useColor, cs);
     }
 
     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {

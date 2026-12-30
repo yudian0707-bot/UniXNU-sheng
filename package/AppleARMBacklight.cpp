@@ -663,7 +663,18 @@ class ShengBacklight : public IOService {
             value->release();
         }
 #endif
-        const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
+        // On macOS 27.3, BCAppleBacklightBrtControl divides OSNumber LminProduct/LmidProduct by 65536
+        // (16.16 fixed-point nits); passing raw integer nits (1, 114) produced 0.000015 / 0.00174 nits
+        // and collapsed CoreBrightness's AABCurveCap to a flat 140-nit floor across 0..190 lux.
+        const struct {const char *key; uint32_t nits;} products[] = {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            {"LminProduct", (uint32_t)kMacMarketingTable[0]},
+            {"LmidProduct", (uint32_t)kMacMarketingTable[12]}
+#else
+            {"LminProduct", kMinNits},
+            {"LmidProduct", kMidNits}
+#endif
+        };
         for (const auto &product : products) {
             if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
                 setProperty(product.key, value);

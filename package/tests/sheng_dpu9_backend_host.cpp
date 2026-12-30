@@ -938,8 +938,9 @@ int main() {
                 assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 0u && sModeMock->dsi[0][kDsiTimingFlushRaw] == 0u);
                 ++sPreDcsSeen;
             } else {
-                // Post-kickoff DCS runs after DSI TIMING_DB/FLUSH have already been cleared.
-                assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 0u && sModeMock->dsi[0][kDsiTimingFlushRaw] == 0u);
+                // Post-kickoff DCS (ianchb/sm8550-mainline 24889bca68) MUST run immediately after
+                // CTL_FLUSH kickoff while DSI TIMING_DB is still armed (1), before clearDsiTimingDb().
+                assert(sModeMock->dsi[0][kDsiTimingDbRaw] == 1u);
                 ++sPostDcsSeen;
             }
             return true;
@@ -953,20 +954,22 @@ int main() {
 
         // 120 -> 60 -> 90 (pre-kickoff + post-kickoff) -> 144 -> 120.
         assert(native_dpu9_set_refresh_hz(60u) == 0 && gDpu9.refreshHz == 60u && sPreDcsSeen == 0u && sPostDcsSeen == 1u);
-        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u && mock.dsi[0][kDsiTimingDbRaw] == 0u);
+        mock.dsi[0][kDsiTimingFlushRaw] = 0u;
         assert(native_dpu9_set_refresh_hz(90u) == 0 && gDpu9.refreshHz == 90u && sPreDcsSeen == 1u && sPostDcsSeen == 2u);
-        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u && mock.dsi[0][kDsiTimingDbRaw] == 0u);
         assert(native_dpu9_set_refresh_hz(144u) == 0 && gDpu9.refreshHz == 144u && sPreDcsSeen == 1u && sPostDcsSeen == 3u);
+        assert(mock.dsi[0][kDsiTimingDbRaw] == 0u);
 
-        // Unlatched kCtlFlushIntf triggers fail-closed rollback (-4) and preserves refreshHz.
+        // Unlatched kCtlFlushIntf triggers fail-closed rollback (-4) and preserves refreshHz (sends post + rollback DCS).
         mock.autoClearIntfFlush = false;
-        assert(native_dpu9_set_refresh_hz(120u) == -4 && gDpu9.refreshHz == 144u);
-        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        assert(native_dpu9_set_refresh_hz(120u) == -4 && gDpu9.refreshHz == 144u && sPostDcsSeen == 5u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u && mock.dsi[0][kDsiTimingDbRaw] == 0u);
         mock.mdp[kCtlFlushOff] = 0u;
         mock.autoClearIntfFlush = true;
 
-        assert(native_dpu9_set_refresh_hz(120u) == 0 && gDpu9.refreshHz == 120u && sPostDcsSeen == 4u);
-        assert(!gDpu9HwLock->held && gHostMmioActive == 0u);
+        assert(native_dpu9_set_refresh_hz(120u) == 0 && gDpu9.refreshHz == 120u && sPostDcsSeen == 6u);
+        assert(!gDpu9HwLock->held && gHostMmioActive == 0u && mock.dsi[0][kDsiTimingDbRaw] == 0u);
         gHostHsDmaFn = nullptr;
         mock.autoClearIntfFlush = false;
     }
