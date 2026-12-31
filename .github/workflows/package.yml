@@ -44,7 +44,7 @@ on:
       turnip_bundle_run_id:
         description: "GitHub Actions run ID containing turnipmetal-a740-bundle artifact"
         type: string
-        default: "52576729419"
+        default: "52950627037"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
