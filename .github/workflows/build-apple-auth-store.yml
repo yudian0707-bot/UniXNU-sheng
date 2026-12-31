@@ -186,7 +186,7 @@ jobs:
           p_mm = Path('compat/AppleAuthStoreCompat.mm')
           sm = p_mm.read_text(encoding='utf-8')
           if '#include <ifaddrs.h>' not in sm:
-              sm = '#include <ifaddrs.h>\n#include <net/if_dl.h>\n' + sm
+              sm = '#include <TargetConditionals.h>\n#include <ifaddrs.h>\n#include <net/if_dl.h>\n' + sm
           anchor = '\tconst char *pn = getprogname();\n\tif (pn != NULL && *pn != \'\\0\') {\n\t\tstrlcpy(g_proc, pn, sizeof(g_proc));\n\t}\n'
           assert anchor in sm, 'Missing getprogname() anchor in AppleAuthStoreCompat.mm'
           alias_block = anchor + (
@@ -407,6 +407,82 @@ jobs:
                   1,
               )
 
+          # 4d. On macOS 27.3 (UniXNU-sheng), native com.apple.fairplayd runs over kernel
+          #     SoftwareAES (0x899/0x89c/0x8a4) without iOS AppleSEPManager/FairPlayIOKit.
+          #     Unblock native fairplayContextIDWithError:/fairplayContextWithError: (fixing
+          #     AMSErrorDomain Code=505 during App Store .pkg download) while keeping Mescal
+          #     SAP routed through unixnu-sapd and store_guid-aligned kbsync routed through
+          #     unixnu-anisetted, and preventing non-IPC business errors from tripping the
+          #     15s fairplayd negative-backoff circuit breaker.
+          fp_probe_old = '\trw_fp_hw_probe_t hw_probe = rw_fp_probe_apple_hw_iokit();\n'
+          fp_probe_new = (
+              '#if TARGET_OS_OSX\n'
+              '\t(void)&rw_fp_probe_apple_hw_iokit;\n'
+              '\trw_fp_hw_probe_t hw_probe = RW_FP_HW_PROBE_PRESENT;\n'
+              '#else\n'
+              '\trw_fp_hw_probe_t hw_probe = rw_fp_probe_apple_hw_iokit();\n'
+              '#endif\n'
+          )
+          assert fp_probe_old in sm, 'Missing rw_fp_probe_apple_hw_iokit anchor in AppleAuthStoreCompat.mm'
+          sm = sm.replace(fp_probe_old, fp_probe_new, 1)
+
+          fp_cb_old = (
+              'static void\n'
+              'rw_fp_cb_record_fail(void)\n'
+              '{\n'
+              '\tint64_t now_ms = rw_monotonic_ms();\n'
+          )
+          fp_cb_new = (
+              'static void\n'
+              'rw_fp_cb_record_fail(void)\n'
+              '{\n'
+              '#if TARGET_OS_OSX\n'
+              '\tif (rw_fp_daemon_files_present()) {\n'
+              '\t\treturn;\n'
+              '\t}\n'
+              '#endif\n'
+              '\tint64_t now_ms = rw_monotonic_ms();\n'
+          )
+          assert fp_cb_old in sm, 'Missing rw_fp_cb_record_fail anchor in AppleAuthStoreCompat.mm'
+          sm = sm.replace(fp_cb_old, fp_cb_new, 1)
+
+          fp_init_old = '\tif (rw_fp_can_probe_native() && orig_fp_initType != NULL) {\n'
+          fp_init_new = (
+              '#if TARGET_OS_OSX\n'
+              '\tif (!rw_sapd_probe_ready() && rw_fp_can_probe_native() && orig_fp_initType != NULL) {\n'
+              '#else\n'
+              '\tif (rw_fp_can_probe_native() && orig_fp_initType != NULL) {\n'
+              '#endif\n'
+          )
+          assert fp_init_old in sm, 'Missing hook_fp_initType anchor in AppleAuthStoreCompat.mm'
+          sm = sm.replace(fp_init_old, fp_init_new, 1)
+
+          kb_sync_old = (
+              '\tbool can_probe = rw_fp_can_probe_native();\n'
+              '\tif (!rw_store_kb_should_call_orig(can_probe)) {\n'
+              '\t\tif (loopback && dsid != 0ULL) {\n'
+              '\t\t\tNSData *pkt = rw_fetch_local_kbsync(dsid);\n'
+          )
+          kb_sync_new = (
+              '\tbool can_probe = rw_fp_can_probe_native();\n'
+              '#if TARGET_OS_OSX\n'
+              '\tif (rw_store_align_effective(RW_STORE_ALIGN_GUID) && loopback && dsid != 0ULL) {\n'
+              '\t\tNSData *pkt = rw_fetch_local_kbsync(dsid);\n'
+              '\t\tif (pkt.length > 0) {\n'
+              '\t\t\trw_log("unixnu_auth[%s]: AMSKeybag kbsync aligned-local OK (dsid=%llu tx=%u -> %lu B)\\n",\n'
+              '\t\t\t    g_proc, (unsigned long long)dsid, txType, (unsigned long)pkt.length);\n'
+              '\t\t\tif (error != NULL) *error = nil;\n'
+              '\t\t\treturn pkt;\n'
+              '\t\t}\n'
+              '\t}\n'
+              '#endif\n'
+              '\tif (!rw_store_kb_should_call_orig(can_probe)) {\n'
+              '\t\tif (loopback && dsid != 0ULL) {\n'
+              '\t\t\tNSData *pkt = rw_fetch_local_kbsync(dsid);\n'
+          )
+          assert kb_sync_old in sm, 'Missing rw_kb_sync_common anchor in AppleAuthStoreCompat.mm'
+          sm = sm.replace(kb_sync_old, kb_sync_new, 1)
+
           # 5. Extend PR #13's hook_ams_device_guid with macOS en0 MAC / hw_hex fallback
           #    when en0 is not IOPrimaryInterface and store_guid is not yet cached.
           pr13_guid_tail = '\treturn orig_ams_device_guid != NULL ? orig_ams_device_guid(self, _cmd) : nil;\n}'
@@ -569,7 +645,8 @@ jobs:
           [ -f /private/var/db/unixnu-auth/adi_platform.txt ] || printf 'mac\n' > /private/var/db/unixnu-auth/adi_platform.txt
           [ -f /private/var/db/unixnu-auth/auth_native_mode.txt ] || printf 'fast\n' > /private/var/db/unixnu-auth/auth_native_mode.txt
           [ -f /private/var/db/unixnu-auth/cdpd_guard.txt ] || printf '0\n' > /private/var/db/unixnu-auth/cdpd_guard.txt
-          chmod 0644 /private/var/db/unixnu-auth/adi_platform.txt /private/var/db/unixnu-auth/auth_native_mode.txt /private/var/db/unixnu-auth/cdpd_guard.txt
+          [ -f /private/var/db/unixnu-auth/store_align.txt ] || printf 'guid,dt,ua\n' > /private/var/db/unixnu-auth/store_align.txt
+          chmod 0644 /private/var/db/unixnu-auth/adi_platform.txt /private/var/db/unixnu-auth/auth_native_mode.txt /private/var/db/unixnu-auth/cdpd_guard.txt /private/var/db/unixnu-auth/store_align.txt
 
           # Fetch FairPlay engines if not yet present
           if [ ! -s /private/var/db/unixnu-auth/fp-engines/libCoreFP.so ] || [ ! -s /private/var/db/unixnu-auth/fp-engines/libstoreapi.so ]; then

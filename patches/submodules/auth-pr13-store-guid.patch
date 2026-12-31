@@ -101,7 +101,7 @@ index cbfe472..7365fc8 100644
 +#define RW_STORE_ALIGN_NOACD_DT   0x200
 +#define RW_STORE_ALIGN_NOACD_UA   0x400
 +static NSString *const kRwMacStoreUA =
-+    @"MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)";
++    @"MacAppStore/3.0 (Macintosh; OS X 26.6; 25F84) AppleWebKit/2626.1.12.11.4 AMS/1 (dt:1)";
 +static int rw_store_align_mode(void);
 +static NSString *rw_store_align_guid(void);
 +static id rw_store_aligned_request(id req);
