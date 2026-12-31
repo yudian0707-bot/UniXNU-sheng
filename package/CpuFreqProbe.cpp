@@ -79,6 +79,8 @@ volatile uint32_t native_cpufreq_count;
 volatile uint32_t sheng_bright_save = 0u;
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
+bool sheng_turnip_gpu_active(void) __attribute__((weak_import));
+uint32_t sheng_turnip_gpu_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
@@ -133,6 +135,7 @@ struct Window {
     int voted;          // level written, -1 none
     uint32_t votedKHz;
     uint32_t preKHz;    // domain state the first time it read enabled, before the vote
+    bool perCore;       // cached kRegDcvsCtrl bit 0
 };
 Window gDomain[3], gL3;
 unsigned gMode;
@@ -767,6 +770,7 @@ void buildLevels(unsigned d) {
     l.hasBoost = false;
     l.boostIndex = 0;
     l.boostKHz = 0;
+    gDomain[d].perCore = (rd32(gDomain[d].va, kRegDcvsCtrl) & 1u) != 0;
     uint32_t prev = 0;
     unsigned rows = 0;
     uint32_t lastRow = 0, lastKHz = 0;
@@ -799,7 +803,7 @@ void setLevel(unsigned d, unsigned at) {
     Window &w = gDomain[d];
     const uint32_t level = levelIndex(gLevels[d], at);
     wr32(w.va, kRegPerfState, level);
-    if (rd32(w.va, kRegDcvsCtrl) & 1)
+    if (w.perCore)
         for (unsigned c = 1; c < kDomainCpus[d]; ++c) wr32(w.va, kRegPerfState + c * 4, level);
     w.voted = (int)level;
     w.votedKHz = levelKHz(gLevels[d], at);
@@ -938,8 +942,10 @@ void governorThread(void *, wait_result_t) {
     uint32_t hidCount = hidActivity();
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    // Track all GPU submit methods (Method 5/19/21 via exported helper when linked, else [5]+[19]+[21]).
+    // Track all GPU submit methods (Turnip when active, else NativeAdreno Method 5/19/21).
     auto gpuSubmitCount = [&]() -> uint32_t {
+        if (&sheng_turnip_gpu_active && &sheng_turnip_gpu_submit_count && sheng_turnip_gpu_active())
+            return sheng_turnip_gpu_submit_count();
         if (&native_adreno_submit_count) return native_adreno_submit_count();
         if (!&native_adreno_method_stats) return 0;
         return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
@@ -1046,7 +1052,8 @@ void governorThread(void *, wait_result_t) {
                 boostEnd = t + hidSpan;
             }
         }
-        if (frameAbs && (&native_adreno_submit_count || &native_adreno_method_stats)) {
+        if (frameAbs && ((&sheng_turnip_gpu_active && &sheng_turnip_gpu_submit_count && sheng_turnip_gpu_active()) ||
+                         &native_adreno_submit_count || &native_adreno_method_stats)) {
             const uint32_t now = gpuSubmitCount();
             if (now != submits) {
                 uint64_t nowNs = 0;

@@ -98,7 +98,12 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.ReportMemoryException";
+ "com.apple.ReportMemoryException,"
+ "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
+ "com.apple.duetexpertd,com.apple.analyticsd,"
+ "com.apple.photoanalysisd,com.apple.mediaanalysisd,"
+ "com.apple.siriinferenced,com.apple.siriknowledged,com.apple.siriactionsd,"
+ "com.apple.modelcatalogd";
 #endif
 static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;

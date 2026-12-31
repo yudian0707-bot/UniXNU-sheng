@@ -48,7 +48,7 @@ on:
       apple_auth_run_id:
         description: "Optional GitHub Actions run ID containing apple-auth-store-macos-16k artifact for TrustCache registration"
         type: string
-        default: "52971686990"
+        default: "53010761379"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
