@@ -2735,7 +2735,6 @@ const NativeDpuBackendOps gShengDpu9Ops = {
 #if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
 static bool dpu9TurnipQuerySurfaceFences(void *, const native_dpu::SurfaceKey *keys, uint32_t keyCount,
                                          uint32_t *issued, uint32_t *retired, uint32_t *status);
-#endif
 
 const NativeDpuBackendOps gShengDpu9TurnipOps = {
     native_dpu::kBackendAbiVersionV2,
