@@ -11,6 +11,7 @@ on:
     branches: [feat/sheng-parity]
     paths:
       - .github/workflows/build-apple-auth-store.yml
+      - patches/submodules/auth-pr13-store-guid.patch
   workflow_dispatch:
     inputs:
       runner:

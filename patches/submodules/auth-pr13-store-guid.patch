@@ -1,43 +1,8 @@
-diff --git a/README.md b/README.md
-index 45c482b..83938cb 100644
---- a/README.md
-+++ b/README.md
-@@ -28,4 +28,30 @@ python3 scripts/build-compat.py --output build/compat --pagesize 16384
- python3 scripts/build-anisetted.py --output build/unixnu-anisetted --pagesize 16384 --sign
- ```
- 
-+## Store GUID alignment (non-SEP App Store purchases)
-+
-+On non-SEP devices the post-authentication `MZBuy` retry could return HTTP 500
-+(`AMSErrorDomain 301`) because `+[AMSDevice deviceGUID]` /
-+`-[SSDevice uniqueDeviceIdentifier]` returned a 40-hex value while kbsync/FairPlay used the
-+persistent 12-hex `store_guid`. `compat` now reads `store_guid` and `store_align` from
-+`unixnu-anisetted`'s loopback `/health` and returns that 12-hex GUID from:
-+
-+- `+[AMSDevice deviceGUID]`
-+- `+[AMSDevice uniqueDeviceId]`
-+- `-[SSDevice uniqueDeviceIdentifier]`
-+
-+`unixnu-anisetted` reads an optional `/private/var/db/unixnu-auth/store_align.txt`:
-+
-+| value | behavior |
-+|---|---|
-+| missing / `guid` (default) | GUID alignment only; keeps the native iOS UA and FairPlay `dt`. Recommended. |
-+| `guid,dt` | additionally reports FairPlay device type `dt:1` (experimental). |
-+| `guid,dt,ua` | additionally uses the MacAppStore `(dt:1)` UA on `/auth/v1/native/fast` and `buyProduct` (experimental: yields plaintext IPAs for Mac-compatible apps, but iOS-only apps can receive `MZCommerce.OsIncompatible`). |
-+| `none` | disable all alignment. |
-+| `noacd`, `noacd_guid`, `noacd_dt`, `noacd_ua` | per-`accountsd` opt-outs (comma-separated with the tokens above). |
-+
-+The mode is cached per process; restart the store/auth daemons or reboot after editing.
-+`/health` is loopback-only. Request diagnostics log header-name presence bitmasks only,
-+never header values or credentials.
-+
- Acknowledgements: based on [nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26) (MPL-2.0; see [LICENSE](LICENSE)).
 diff --git a/anisetted/unixnu_anisetted.mm b/anisetted/unixnu_anisetted.mm
-index 4934637..bbce444 100644
+index 83112af..b31949b 100644
 --- a/anisetted/unixnu_anisetted.mm
 +++ b/anisetted/unixnu_anisetted.mm
-@@ -825,6 +825,43 @@
+@@ -891,6 +891,43 @@ https_apple_request(NSString *method, NSString *urlStr, NSDictionary<NSString *,
  // ============================================================================
  // Persistent Clean-Room ADI / Store AMD / Store MD / KBSYNC State Manager
  // ============================================================================
@@ -81,25 +46,25 @@ index 4934637..bbce444 100644
  struct AnisetteState {
      // Lock hierarchy (strictly outer -> inner): gsa_prov_mu or store_prov_mu BEFORE mu.
      // mu protects ONLY fast in-memory state and local file commits; it is NEVER held across
-@@ -1702,19 +1739,22 @@ void erase_store_profile(void) {
-         bool sprov = (store_profile != nullptr);
+@@ -1902,19 +1939,22 @@ struct AnisetteState {
          size_t md_cnt = md_profiles.size();
+         const char *aplat = prov ? fuxi_ani_platform_name(platform_of_profile(*profile)) : "none";
          std::string ri = json_escape(routing_info);
 +        std::string sg = json_escape(store_guid);
          uint64_t gh = gsa_hits, sh = store_hits, kh = kbsync_hits;
          pthread_mutex_unlock(&mu);
          std::string ver = json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
--        char buf[512];
+-        char buf[640];
 +        std::string align = json_escape(fuxi_store_align_mode_read());
 +        char buf[1024];
          snprintf(buf, sizeof(buf),
                   "{\"status\":\"ok\",\"engine\":\"redwood-apple-auth\","
-                  "\"provisioned\":%s,\"store_provisioned\":%s,"
-                  "\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,"
+                  "\"provisioned\":%s,\"adi_platform\":\"%s\",\"store_provisioned\":%s,"
+                  "\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"login_code\":true,"
                   "\"gsa_hits\":%llu,\"store_hits\":%llu,\"kbsync_hits\":%llu,"
 +                 "\"store_guid\":\"%s\",\"store_align\":\"%s\","
                   "\"rinfo\":\"%s\",\"version\":\"%s\"}",
-                  prov ? "true" : "false", sprov ? "true" : "false", md_cnt,
+                  prov ? "true" : "false", aplat, sprov ? "true" : "false", md_cnt,
                   (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,
 -                 ri.c_str(), ver.c_str());
 +                 sg.c_str(), align.c_str(), ri.c_str(), ver.c_str());
@@ -107,10 +72,10 @@ index 4934637..bbce444 100644
      }
  };
 diff --git a/compat/AppleAuthStoreCompat.mm b/compat/AppleAuthStoreCompat.mm
-index 51860c7..5fd233b 100644
+index cbfe472..7365fc8 100644
 --- a/compat/AppleAuthStoreCompat.mm
 +++ b/compat/AppleAuthStoreCompat.mm
-@@ -115,6 +115,50 @@ xpc_connection_t unixnu_orig_xpc_connection_create_mach_service(
+@@ -116,6 +116,50 @@ static volatile int g_ams_ani_done = 0;
  static volatile int g_ams_kb_done = 0;
  static volatile int g_ani_url_sandbox_denied = 0;
  
@@ -161,7 +126,7 @@ index 51860c7..5fd233b 100644
  /* BEGIN RW_V54_AUTH_LOGIC */
  typedef enum {
  	RW_APS_ACTION_PASSTHROUGH = 0,
-@@ -4984,6 +5028,9 @@ typedef id (*rw_fp_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSInteger, i
+@@ -4959,6 +5003,9 @@ static id (*orig_ss_fp_devtype)(id, SEL);
  static id
  hook_ss_fp_devtype(id self, SEL _cmd)
  {
@@ -171,7 +136,7 @@ index 51860c7..5fd233b 100644
  	if (!rw_fp_can_probe_native()) {
  		return nil;
  	}
-@@ -5716,6 +5763,9 @@ typedef id (*rw_media_tok_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, i
+@@ -5691,6 +5738,9 @@ static id (*orig_fp_devtype)(id, SEL);
  static id
  hook_fp_devtype(id self, SEL _cmd)
  {
@@ -181,7 +146,7 @@ index 51860c7..5fd233b 100644
  	/*
  	 * Return nil on non-SEP boards (matching hook_fp_devtype_accountsd and
  	 * hook_fp_devtype_nil_only) to avoid FairPlay -42184 without polluting
-@@ -5739,9 +5789,51 @@ typedef id (*rw_media_tok_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, i
+@@ -5714,9 +5764,51 @@ hook_fp_devtype_accountsd(id self, SEL _cmd)
  {
  	(void)self;
  	(void)_cmd;
@@ -233,7 +198,7 @@ index 51860c7..5fd233b 100644
  static id
  rw_account_continue_block(id self, SEL _cmd, id block)
  {
-@@ -6033,6 +6125,37 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -6008,6 +6100,37 @@ hook_mreq_setURL(id self, SEL _cmd, NSURL *url)
  
  static NSString *rw_anisette_configured_url(void);
  
@@ -271,7 +236,7 @@ index 51860c7..5fd233b 100644
  /*
   * accountsd MZAuth legacy SAP v200 compatibility rewrite:
   * Strictly scoped to g_is_accountsd + active anisette_url + POST https://auth.itunes.apple.com/auth/v1/native.
-@@ -6081,9 +6204,25 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -6056,9 +6179,25 @@ rw_rewrite_accountsd_auth_request(id req)
  			return req;
  		}
  		mreq.URL = newURL;
@@ -300,7 +265,7 @@ index 51860c7..5fd233b 100644
  		}
  		return mreq;
  	}
-@@ -6105,6 +6244,54 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -6080,6 +6219,54 @@ rw_rewrite_accountsd_auth_request(id req)
  static void rw_dd_capture_request_headers(id req);
  static void rw_dd_capture_response_cookies(id result);
  
@@ -355,7 +320,7 @@ index 51860c7..5fd233b 100644
  /* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
  static __thread int t_in_ams_sess_create = 0;
  
-@@ -6117,6 +6304,13 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -6092,6 +6279,13 @@ rw_prepare_ams_sess_args(id req, id h2, id __autoreleasing *effReqOut, id __auto
  		*effReqOut = rw_rewrite_accountsd_auth_request(req);
  		return;
  	}
@@ -369,7 +334,7 @@ index 51860c7..5fd233b 100644
  	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
  	NSString *us = u.absoluteString;
  	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
-@@ -6497,6 +6691,7 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -6472,6 +6666,7 @@ install_store_hooks(void)
  	static bool done_asd = false;
  	static bool done_req = false;
  	static bool done_shim = false;
@@ -377,7 +342,7 @@ index 51860c7..5fd233b 100644
  
  	if (g_is_accountsd && !done_acd) {
  		if (rw_hook_method("ACDDatabaseConnection", "managedObjectContext", false,
-@@ -6555,6 +6750,23 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -6530,6 +6725,23 @@ install_store_hooks(void)
  			__atomic_store_n(&g_store_req_done, 1, __ATOMIC_RELEASE);
  		}
  	}
@@ -401,7 +366,7 @@ index 51860c7..5fd233b 100644
  	if (!g_is_accountsd && !done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
  		int cnt = 0;
  		cnt += rw_hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
-@@ -8552,6 +8764,161 @@ typedef id (*rw_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+@@ -8746,6 +8958,161 @@ rw_anisette_loopback_req(NSString *method, NSString *pathSuffix, NSString *conte
  	return respData;
  }
  
