@@ -658,34 +658,19 @@ jobs:
 
               addon_path = files_dir / addon_fat
               trust_path = files_dir / trust_fat
+              trust_orig = t / 'trust.orig'
+              shutil.copyfile(trust_path, trust_orig)
               addon_out = t / 'gpuaddon.out'
+              trust_native_out = t / 'trust-native.out'
               trust_out = t / 'trust.out'
-              subprocess.run(
-                  [sys.executable, str(core / 'scripts/addon-add-dir.py'),
-                   str(addon_path), str(addon_out),
-                   'GPUBundles/TurnipMetal.bundle', str(bundle)],
-                  check=True,
-              )
-              shutil.copyfile(addon_out, addon_path)
-
-              cdhashes = []
-              for macho in (exe, dylib):
-                  h = macho_cdhash(macho)
-                  proc = subprocess.run(['codesign', '-dvvv', str(macho)], capture_output=True, text=True, check=False)
-                  combined = (proc.stdout or '') + (proc.stderr or '')
-                  m = re.search(r'^CDHash=([0-9a-fA-F]{40})$', combined, re.MULTILINE)
-                  if m and m.group(1).lower() != h:
-                      raise SystemExit(f'CDHash mismatch for {macho}: codesign={m.group(1).lower()} parsed={h}')
-                  print(f'CDHash {macho.name}: {h}')
-                  cdhashes.append(h)
 
               # Include sheng-osk (v1.0.1 + v1.1.0 unified/split) and ShengTouchKeyboard.app CDHashes for AMFI trustcache.
-              cdhashes.extend([
+              common_cdhashes = [
                   'f0096531a3b9ec9636c642cf365eb11f5b4e84dc',
                   'e16d040470ba91ee484b6ece842f0070055e9ab4',
                   'd12acac1d9dc58da22c296e3bf9277d69bfdc5b7',
                   'b6cc0575f0effdde21f9be54f79adeab14b3db3e',
-              ])
+              ]
 
               auth_run_id = os.environ.get('APPLE_AUTH_RUN_ID', '').strip()
               if auth_run_id:
@@ -721,25 +706,86 @@ jobs:
                       if h not in auth_manifest.get('cdhashes', []):
                           raise SystemExit(f'CDHash {h} for {macho.name} missing from AppleAuthStore manifest.json')
                       print(f'CDHash AppleAuthStore {macho.name}: {h}')
-                      cdhashes.append(h)
+                      common_cdhashes.append(h)
 
-              cdhashes = list(dict.fromkeys(cdhashes))
+              common_cdhashes = list(dict.fromkeys(common_cdhashes))
+              toml_path = files_dir / 'EFI/UniXNU/unixnu.toml'
+              if not toml_path.is_file():
+                  raise SystemExit(f'Missing {toml_path}')
+              toml_base = toml_path.read_text()
+
+              env = dict(os.environ)
+              env.update({
+                  'UNIXNU_PAGE_SIZE': '16384',
+                  'UNIXNU_GPU_BACKEND': 'native',
+                  'SHENG_RAM_GB': '12',
+                  'UNIXNU_FIRMWARE_DEFINES': 'SHENG_RAM_GB=12',
+              })
+              sectors = payload_size // 512
+
+              # 1) Re-emit NativeMetal boot-12gb.img with AppleAuthStore + sheng-osk trustcache & sshd enabled.
               subprocess.run(
                   [sys.executable, str(core / 'scripts/trust-append-module.py'),
-                   str(trust_path), str(trust_out), *cdhashes],
+                   str(trust_orig), str(trust_native_out), *common_cdhashes],
+                  check=True,
+              )
+              shutil.copyfile(trust_native_out, trust_path)
+              toml_native = add_kernel_arg(toml_base, 'enable-jobs=com.openssh.sshd', skip_install=True)
+              toml_path.write_text(toml_native)
+
+              payload_native = t / 'payload-native.img'
+              subprocess.run(
+                  ['mformat', '-C', '-F', '-T', str(sectors), '-v', 'SHENGESP', '-N', '53484e47', '-i', str(payload_native), '::'],
+                  check=True,
+              )
+              for entry in sorted(files_dir.iterdir()):
+                  subprocess.run(['mcopy', '-i', str(payload_native), '-s', '-Q', '-m', str(entry), '::/'], check=True)
+
+              boot_native_tmp = t / 'boot-12gb-native.img'
+              subprocess.run(
+                  [sys.executable, str(core / 'unixnu'), 'bootimg',
+                   '-D', str(device),
+                   '--os', 'macos-27',
+                   '--uefi', str(uefi),
+                   '--ramdisk', str(payload_native),
+                   '-o', str(boot_native_tmp)],
+                  env=env,
+                  check=True,
+              )
+              shutil.copyfile(boot_native_tmp, boot_in)
+
+              # 2) Stage TurnipMetal.bundle + CDHashes + gpu-turnip=1 and emit boot-12gb-turnip.img.
+              subprocess.run(
+                  [sys.executable, str(core / 'scripts/addon-add-dir.py'),
+                   str(addon_path), str(addon_out),
+                   'GPUBundles/TurnipMetal.bundle', str(bundle)],
+                  check=True,
+              )
+              shutil.copyfile(addon_out, addon_path)
+
+              cdhashes = []
+              for macho in (exe, dylib):
+                  h = macho_cdhash(macho)
+                  proc = subprocess.run(['codesign', '-dvvv', str(macho)], capture_output=True, text=True, check=False)
+                  combined = (proc.stdout or '') + (proc.stderr or '')
+                  m = re.search(r'^CDHash=([0-9a-fA-F]{40})$', combined, re.MULTILINE)
+                  if m and m.group(1).lower() != h:
+                      raise SystemExit(f'CDHash mismatch for {macho}: codesign={m.group(1).lower()} parsed={h}')
+                  print(f'CDHash {macho.name}: {h}')
+                  cdhashes.append(h)
+
+              cdhashes = list(dict.fromkeys(cdhashes + common_cdhashes))
+              subprocess.run(
+                  [sys.executable, str(core / 'scripts/trust-append-module.py'),
+                   str(trust_orig), str(trust_out), *cdhashes],
                   check=True,
               )
               shutil.copyfile(trust_out, trust_path)
 
-              toml_path = files_dir / 'EFI/UniXNU/unixnu.toml'
-              if not toml_path.is_file():
-                  raise SystemExit(f'Missing {toml_path}')
-              toml_text = add_kernel_arg(toml_path.read_text(), 'gpu-turnip=1')
-              toml_text = add_kernel_arg(toml_text, 'enable-jobs=com.openssh.sshd', skip_install=True)
+              toml_text = add_kernel_arg(toml_native, 'gpu-turnip=1')
               toml_path.write_text(toml_text)
 
               payload_turnip = t / 'payload-turnip.img'
-              sectors = payload_size // 512
               subprocess.run(
                   ['mformat', '-C', '-F', '-T', str(sectors), '-v', 'SHENGESP', '-N', '53484e47', '-i', str(payload_turnip), '::'],
                   check=True,
@@ -749,13 +795,6 @@ jobs:
 
               if boot_out.exists():
                   boot_out.unlink()
-              env = dict(os.environ)
-              env.update({
-                  'UNIXNU_PAGE_SIZE': '16384',
-                  'UNIXNU_GPU_BACKEND': 'native',
-                  'SHENG_RAM_GB': '12',
-                  'UNIXNU_FIRMWARE_DEFINES': 'SHENG_RAM_GB=12',
-              })
               subprocess.run(
                   [sys.executable, str(core / 'unixnu'), 'bootimg',
                    '-D', str(device),
@@ -773,8 +812,8 @@ jobs:
               size = p.stat().st_size
               digest = hashlib.sha256(p.read_bytes()).hexdigest()
               print(f'{label}: {size} bytes sha256 {digest}')
-          if boot_out.stat().st_size > 202375168:
-              raise SystemExit(f'boot-12gb-turnip.img exceeds 202375168 bytes ({boot_out.stat().st_size})')
+              if size > 202375168:
+                  raise SystemExit(f'{label} exceeds 202375168 bytes ({size})')
           PY
 
       - name: dump IOHIDEvent color symbols (for Stage A3 True Tone)
