@@ -380,12 +380,25 @@ if paired:
         '            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}\n'
         '            else if(slot.memory){slot.memory->complete();}'
     )
+    turnip_slot_assign_anchor = '        if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),anchorPa);'
+    set_props_anchor = (
+        '            if(OSNumber *lvl=OSDynamicCast(OSNumber,dict->getObject("IOMFBBrightnessLevel"))) {\n'
+        '                const int32_t raw=static_cast<int32_t>(lvl->unsigned32BitValue());\n'
+        '                setProperty("IOMFBBrightnessLevel",lvl);\n'
+        '                if(&qcom_dsi_backlight_set_level)(void)qcom_dsi_backlight_set_level(raw);\n'
+        '                else if(&sheng_backlight_set_level)(void)sheng_backlight_set_level(raw);\n'
+        '                else if(&qcom_dsi_backlight_set_nits)(void)qcom_dsi_backlight_set_nits(raw);\n'
+        '                if(dict->getCount()==1)return kIOReturnSuccess;\n'
+        '            }'
+    )
+    require(nld_orig.count(set_props_anchor) == 1, f'Unique NativeLegacyDisplay setProperties anchor (found {nld_orig.count(set_props_anchor)})')
     if nld_turnip:
         require(nld_orig.count(turnip_wake_reg) == 1, f'Unique NativeLegacyDisplay wake register anchor (found {nld_orig.count(turnip_wake_reg)})')
         require(nld_orig.count(turnip_wake_unreg) == 1, f'Unique NativeLegacyDisplay wake unregister anchor (found {nld_orig.count(turnip_wake_unreg)})')
         require(nld_orig.count(turnip_ubwc_probe_anchor) == 1, f'Unique NativeLegacyDisplay UBWC probe anchor (found {nld_orig.count(turnip_ubwc_probe_anchor)})')
         require(nld_orig.count(turnip_ubwc_map_anchor) == 1, f'Unique NativeLegacyDisplay UBWC map anchor (found {nld_orig.count(turnip_ubwc_map_anchor)})')
         require(nld_orig.count(turnip_ubwc_evict_anchor) == 1, f'Unique NativeLegacyDisplay UBWC evict anchor (found {nld_orig.count(turnip_ubwc_evict_anchor)})')
+        require(nld_orig.count(turnip_slot_assign_anchor) == 1, f'Unique NativeLegacyDisplay slot assign anchor (found {nld_orig.count(turnip_slot_assign_anchor)})')
     nld_patched = nld_orig.replace(
         cls_anchor,
         'extern "C" {\n'
@@ -396,8 +409,17 @@ if paired:
         + ('void sheng_turnip_gpu_register_display_wake(void (*)(void *), void *);\n'
            'bool sheng_dpu9_turnip_ubwc_enabled(void);\n'
            'bool sheng_dpu9_probe_turnip_ubwc_surface(OSObject *, uint64_t, uint64_t, uint64_t *);\n'
+           'void sheng_dpu9_set_scanout_surface(unsigned, uint64_t, void *);\n'
            'void native_adreno_clear_ubwc_surface(uint64_t);\n' if nld_turnip else '')
         + '}\n' + cls_anchor,
+        1,
+    ).replace(
+        set_props_anchor,
+        set_props_anchor + '\n'
+        '            if(OSObject *amb=dict->getObject("AmbientBrightness")) {\n'
+        '                setProperty("AmbientBrightness",amb);\n'
+        '                if(dict->getCount()==1)return kIOReturnSuccess;\n'
+        '            }',
         1,
     )
     if nld_turnip:
@@ -430,6 +452,10 @@ if paired:
             turnip_ubwc_evict_anchor,
             '            if(slot.compMemory){slot.compMemory->complete();OSSafeReleaseNULL(slot.compMemory);}\n'
             '            else if(slot.memory){if(slot.ubwc.active)native_adreno_clear_ubwc_surface(slot.anchorPhysical);slot.memory->complete();}',
+            1,
+        ).replace(
+            turnip_slot_assign_anchor,
+            '        sheng_dpu9_set_scanout_surface(unsigned(pick),anchorPa,surface);',
             1,
         )
     nld_patched = nld_patched.replace(
@@ -520,6 +546,7 @@ if paired:
         '                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",prefTimings) &&\n'
         '                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&\n'
         '                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
+        '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&\n'
         '                 setProperty("IOMFBDisableFlip",kOSBooleanTrue);\n'
         '        } while(false);\n'
         '        OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);\n'

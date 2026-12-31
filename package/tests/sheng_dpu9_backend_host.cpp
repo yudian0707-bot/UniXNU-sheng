@@ -1002,6 +1002,9 @@ int main() {
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcUnpackPat] == 0x03010002u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == (1u << 30));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] == (0x87u | (2u << 18)));
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppCdpCntl] == kSsppUbwcCdpCntl);
+    assert(mock.mdp[v0 + kSsppCreqLut0] == kSsppUbwcCreqLut0);
+    assert(mock.mdp[v0 + kSsppCreqLut1] == kSsppUbwcCreqLut1);
     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & (kMdpOpBwcEn | kMdpOpPeOverride)) == (kMdpOpBwcEn | kMdpOpPeOverride));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcSize] == ((2032u << 16) | 1524u));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcImgSize] == ((2032u << 16) | 3048u));
@@ -1040,6 +1043,9 @@ int main() {
     assert(ops->present(ops->context, &layers[0], 1u, false, &hint));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] == 0x87u);
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppCdpCntl] == 0x0000001du);
+    assert(mock.mdp[v0 + kSsppCreqLut0] == 0x11223344u);
+    assert(mock.mdp[v0 + kSsppCreqLut1] == 0x55667788u);
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] == 0u);
     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & kMdpOpBwcEn) == 0u);
     mock.nowNs += 1000u;
@@ -1048,9 +1054,12 @@ int main() {
 
     // Replacing a slot must withdraw its old anchor before the backing
     // can be reused, without dropping another owner's publication.
-    native_dpu_set_scanout_slot(8u, oldKey0);
+    int dummySurf = 0;
+    sheng_dpu9_set_scanout_surface(8u, oldKey0, &dummySurf);
+    assert(gScanoutSlotPa[8u] == oldKey0 && gScanoutSlotSurface[8u] == &dummySurf);
     native_dpu_set_scanout_slot(9u, oldKey0);
     native_dpu_clear_scanout_slot_if_matches(8u, oldKey0);
+    assert(gScanoutSlotSurface[8u] == nullptr);
     assert(native_adreno_is_dpu_scanout_surface(oldKey0));
     native_dpu_clear_scanout_slot_if_matches(9u, oldKey0);
     assert(!native_adreno_is_dpu_scanout_surface(oldKey0));

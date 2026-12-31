@@ -24,6 +24,7 @@ extern volatile int32_t native_thermal_now[THERMAL_GROUPS] __attribute__((weak_i
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern uint32_t native_dpu9_get_refresh_hz(void) __attribute__((weak_import));
 void sheng_telemetry_probe(void);
 }
 
@@ -92,7 +93,8 @@ class ShengTelemetry : public IOService {
         if (minSpeedPct < 10u) minSpeedPct = 10u;
         if (minSpeedPct > 100u) minSpeedPct = 100u;
         setU32("cpu-speed-limit", minSpeedPct);
-        setU32("refresh-hz", kShengRefreshHz);
+        const uint32_t hz = &native_dpu9_get_refresh_hz ? native_dpu9_get_refresh_hz() : 0u;
+        setU32("refresh-hz", (hz >= 30u && hz <= 240u) ? hz : kShengRefreshHz);
         setU32("gpu-max-mhz", kShengGpuMaxMhz);
     }
 

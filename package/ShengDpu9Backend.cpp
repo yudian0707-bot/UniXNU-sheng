@@ -176,6 +176,12 @@ constexpr uint32_t kIntfFrameCount       = 0x00acu;
 constexpr uint32_t kDpuFetchCfgReset     = 0x00000087u;
 constexpr uint32_t kSsppDangerLutDefault = 0x0003ffffu;
 constexpr uint32_t kSsppSafeLutDefault   = 0x0000fe00u;
+// Mainline SM8550 DPU 9.0 UBWC macrotile QoS (dpu_hw_sspp.c / DpuUbwc.h):
+// CDP_CNTL = CDP_EN | UBWC_META_EN | TILE_AMORTIZE_EN | PRELOAD_AHEAD_64 (0xf),
+// CREQ_LUT = 0x0011223344556677 (DPU_QOS_LUT_USAGE_MACROTILE).
+constexpr uint32_t kSsppUbwcCdpCntl      = 0x0000000fu;
+constexpr uint32_t kSsppUbwcCreqLut0     = 0x44556677u;
+constexpr uint32_t kSsppUbwcCreqLut1     = 0x00112233u;
 constexpr uint32_t kMdpOpBwcEn           = 1u << 0;
 constexpr uint32_t kMdpOpFlipLr          = 1u << 13;
 constexpr uint32_t kMdpOpFlipUd          = 1u << 14;
@@ -1141,6 +1147,9 @@ static void resetPipeUbwcState(Dpu9State &st, unsigned pipe) {
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, 0u);
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig,
                 st.vig0Qos.fetchCfg ? st.vig0Qos.fetchCfg : kDpuFetchCfgReset);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCdpCntl, st.vig0Qos.cdpCntl);
+    if (st.vig0Qos.creq0) st.io.wrMdp(st.io.cookie, base + kSsppCreqLut0, st.vig0Qos.creq0);
+    if (st.vig0Qos.creq1) st.io.wrMdp(st.io.cookie, base + kSsppCreqLut1, st.vig0Qos.creq1);
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, 0u);
@@ -1655,6 +1664,9 @@ static void programPipeRec0(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
                         kUbwcStaticCtrlRgb40 | (scaledUbwcStats ? (1u << 24) : 0u));
             st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig,
                         encodeMainlineFetchConfig(st.ubwc.highestBankBit));
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCdpCntl, kSsppUbwcCdpCntl);
+            st.io.wrMdp(st.io.cookie, base + kSsppCreqLut0, kSsppUbwcCreqLut0);
+            st.io.wrMdp(st.io.cookie, base + kSsppCreqLut1, kSsppUbwcCreqLut1);
             opMode |= kMdpOpBwcEn;
             const bool wasUbwc = (st.ubwcPipeMask & pBit) != 0u;
             st.ubwcPipeMask |= pBit;
@@ -2721,12 +2733,9 @@ const NativeDpuBackendOps gShengDpu9Ops = {
 };
 
 #if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
-static bool dpu9TurnipQuerySurfaceFences(void *, const native_dpu::SurfaceKey *, uint32_t,
-                                         uint32_t *issued, uint32_t *retired, uint32_t *status) {
-    if (!issued || !retired || !status) return false;
-    *status = native_dpu::kFenceReadyGlobal;
-    return sheng_turnip_gpu_query_fences(issued, retired);
-}
+static bool dpu9TurnipQuerySurfaceFences(void *, const native_dpu::SurfaceKey *keys, uint32_t keyCount,
+                                         uint32_t *issued, uint32_t *retired, uint32_t *status);
+#endif
 
 const NativeDpuBackendOps gShengDpu9TurnipOps = {
     native_dpu::kBackendAbiVersionV2,
@@ -2791,8 +2800,44 @@ struct UbwcRegistryEntry {
 
 UbwcRegistryEntry gUbwcEntries[kUbwcMaxEntries];
 uint64_t gScanoutSlotPa[kScanoutMaxSlots];
+void *gScanoutSlotSurface[kScanoutMaxSlots];
 uint32_t gUbwcEntryCount = 0u;
 IOLock *gUbwcLock = nullptr;
+
+#if defined(SHENG_TURNIP_GPU) && !defined(SHENG_DPU9_HOST_TEST)
+static bool dpu9TurnipQuerySurfaceFences(void *, const native_dpu::SurfaceKey *keys, uint32_t keyCount,
+                                         uint32_t *issued, uint32_t *retired, uint32_t *status) {
+    if (!issued || !retired || !status) return false;
+    *status = native_dpu::kFenceReadyGlobal;
+    const void *surfs[native_dpu::kMaxLayers]{};
+    uint32_t resolved = 0u;
+    if (keys && keyCount > 0u) {
+        const uint32_t n = keyCount < native_dpu::kMaxLayers ? keyCount : native_dpu::kMaxLayers;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint64_t pa = keys[i].anchorPa ? keys[i].anchorPa : keys[i].first;
+            if (!pa) continue;
+            for (unsigned s = 0u; s < kScanoutMaxSlots; ++s) {
+                if (__atomic_load_n(&gScanoutSlotPa[s], __ATOMIC_ACQUIRE) == pa) {
+                    void *surf = __atomic_load_n(&gScanoutSlotSurface[s], __ATOMIC_ACQUIRE);
+                    if (surf) {
+                        surfs[resolved++] = surf;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const bool busy = (keys && keyCount > 0u && resolved == keyCount)
+        ? sheng_turnip_gpu_surfaces_writing(surfs, resolved)
+        : sheng_turnip_gpu_any_writing();
+    // NativeLegacyDisplay captures fenceTarget = *issued once per request and considers it
+    // ready once int32_t(*retired - fenceTarget) >= 0; (1, 0) holds the flip while any queried
+    // surface has an unretired/cold/held GPU write, and (1, 1) releases it immediately once done.
+    *issued = 1u;
+    *retired = busy ? 0u : 1u;
+    return true;
+}
+#endif
 
 void ubwcLock() {
     if (!gUbwcLock) return;
@@ -3077,15 +3122,28 @@ uint32_t native_dpu_ubwc_hbb(void) {
 }
 
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
-    if (slot < kScanoutMaxSlots) __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
+    if (slot < kScanoutMaxSlots) {
+        if (!physical) __atomic_store_n(&gScanoutSlotSurface[slot], nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
+    }
+}
+
+void sheng_dpu9_set_scanout_surface(unsigned slot, uint64_t physical, void *surface) {
+    if (slot < kScanoutMaxSlots) {
+        __atomic_store_n(&gScanoutSlotSurface[slot], physical ? surface : nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
+    }
 }
 
 // Called under the slot owner's gate, before completing either descriptor.
 // An old retirement must never withdraw a successor's publication.
 void native_dpu_clear_scanout_slot_if_matches(unsigned slot, uint64_t physical) {
-    if (slot < kScanoutMaxSlots && physical)
-        __atomic_compare_exchange_n(&gScanoutSlotPa[slot], &physical, 0ull, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (slot < kScanoutMaxSlots && physical) {
+        if (__atomic_compare_exchange_n(&gScanoutSlotPa[slot], &physical, 0ull, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&gScanoutSlotSurface[slot], nullptr, __ATOMIC_RELEASE);
+        }
+    }
 }
 
 bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa) {

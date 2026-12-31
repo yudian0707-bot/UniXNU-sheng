@@ -130,6 +130,9 @@ volatile uint32_t gTurnipIrqAttached = 0u;
 volatile uint32_t gTurnipIrqCount = 0u;
 volatile uint32_t gTurnipIrqEmpty = 0u;
 volatile uint32_t gTurnipSubmits = 0u;
+volatile uint32_t gDispFenceQueries = 0u;
+volatile uint32_t gDispFenceBusy = 0u;
+volatile uint32_t gDispFenceFallback = 0u;
 volatile uint32_t gFaultCount = 0u;
 volatile uint32_t gLastFaultStatus = 0u;
 volatile uint32_t gLastFaultFsr = 0u;
@@ -405,6 +408,8 @@ void turnipRetireWork(thread_call_param_t, thread_call_param_t)
         gTurnipDevice.retired();
     }
     releaseMultiRingOobIfIdle();
+    void (*cb)(void *) = __atomic_load_n(&gDisplayWakeCb, __ATOMIC_ACQUIRE);
+    if (cb) cb(__atomic_load_n(&gDisplayWakeCtx, __ATOMIC_RELAXED));
 }
 
 void turnipFaultWork(thread_call_param_t, thread_call_param_t)
@@ -971,6 +976,25 @@ bool sheng_turnip_gpu_query_fences(uint32_t *issued, uint32_t *retired)
     return true;
 }
 
+bool sheng_turnip_gpu_surfaces_writing(const void *const *surfaces, uint32_t count)
+{
+    if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u || !surfaces || !count) return false;
+    (void)__atomic_fetch_add(&gDispFenceQueries, 1u, __ATOMIC_RELAXED);
+    const bool busy = gTurnipDevice.surfacesWriting(surfaces, count);
+    if (busy) (void)__atomic_fetch_add(&gDispFenceBusy, 1u, __ATOMIC_RELAXED);
+    return busy;
+}
+
+bool sheng_turnip_gpu_any_writing(void)
+{
+    if (__atomic_load_n(&gTurnipReady, __ATOMIC_ACQUIRE) == 0u) return false;
+    (void)__atomic_fetch_add(&gDispFenceQueries, 1u, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&gDispFenceFallback, 1u, __ATOMIC_RELAXED);
+    const bool busy = gTurnipDevice.anyWriting();
+    if (busy) (void)__atomic_fetch_add(&gDispFenceBusy, 1u, __ATOMIC_RELAXED);
+    return busy;
+}
+
 void sheng_turnip_gpu_register_display_wake(void (*cb)(void *), void *ctx)
 {
     __atomic_store_n(&gDisplayWakeCtx, ctx, __ATOMIC_RELAXED);
@@ -992,7 +1016,7 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
     uint32_t curFsr = 0u, curFsynr = 0u;
     uint64_t curFar = 0u;
     (void)readSmmuFault(&curFsr, &curFar, &curFsynr);
-    add("hw: ready=%u active=%u irq_att=%u irqs=%u submits=%u faults=%u last_int=%#x fsr=%#x(now=%#x) far=%#llx ap=%#x/%#x\n",
+    add("hw: ready=%u active=%u irq_att=%u irqs=%u submits=%u faults=%u last_int=%#x fsr=%#x(now=%#x) far=%#llx ap=%#x/%#x disp_f=%u/%u/%u\n",
         ready, active,
         __atomic_load_n(&gTurnipIrqAttached, __ATOMIC_RELAXED),
         __atomic_load_n(&gTurnipIrqCount, __ATOMIC_RELAXED),
@@ -1001,7 +1025,10 @@ size_t sheng_turnip_gpu_describe(char *out, size_t size)
         __atomic_load_n(&gLastFaultStatus, __ATOMIC_RELAXED),
         __atomic_load_n(&gLastFaultFsr, __ATOMIC_RELAXED), curFsr,
         static_cast<unsigned long long>(__atomic_load_n(&gLastFaultFar, __ATOMIC_RELAXED)),
-        native_adreno_cp_aperture[0], native_adreno_cp_aperture[1]);
+        native_adreno_cp_aperture[0], native_adreno_cp_aperture[1],
+        __atomic_load_n(&gDispFenceQueries, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDispFenceBusy, __ATOMIC_RELAXED),
+        __atomic_load_n(&gDispFenceFallback, __ATOMIC_RELAXED));
     add("first: int=%#x fsr=%#x fsynr=%#x far=%#llx | smmu: fsr=%#x fsynr=%#x far=%#llx | boot_far=%#llx\n",
         __atomic_load_n(&gFirstFaultStatus, __ATOMIC_RELAXED),
         __atomic_load_n(&gFirstFaultFsr, __ATOMIC_RELAXED),
