@@ -220,6 +220,28 @@ jobs:
               )
           gsa_hdrs_anchor = '\t\t\t\trw_dict_set_key_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);\n'
           if gsa_hdrs_anchor in sm:
+              dict_get_fn = (
+                  'static id\n'
+                  'rw_dict_get_key_ci(NSDictionary *dict, NSString *key)\n'
+                  '{\n'
+                  '\tif (dict == nil || key == nil) {\n'
+                  '\t\treturn nil;\n'
+                  '\t}\n'
+                  '\tid direct = dict[key];\n'
+                  '\tif (direct != nil) {\n'
+                  '\t\treturn direct;\n'
+                  '\t}\n'
+                  '\tfor (id ek in dict) {\n'
+                  '\t\tif ([ek isKindOfClass:[NSString class]] &&\n'
+                  '\t\t    [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame) {\n'
+                  '\t\t\treturn dict[ek];\n'
+                  '\t\t}\n'
+                  '\t}\n'
+                  '\treturn nil;\n'
+                  '}\n\n'
+              )
+              if 'rw_dict_get_key_ci(' not in sm:
+                  sm = sm.replace('static void\nrw_dict_set_key_ci(', dict_get_fn + 'static void\nrw_dict_set_key_ci(', 1)
               sm = sm.replace(
                   gsa_hdrs_anchor,
                   gsa_hdrs_anchor + (
