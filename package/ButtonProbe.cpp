@@ -25,6 +25,7 @@ extern "C" {
 extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_touch_rotation_deg __attribute__((weak_import));
 #endif
 
@@ -149,6 +150,15 @@ uint32_t pressed() {
     return mask;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+bool displayAlreadyDark() {
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (&native_backlight_bl_en && __atomic_load_n(&native_backlight_bl_en[0], __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&native_backlight_bl_en[5], __ATOMIC_ACQUIRE) == 0u) return true;
+    return false;
+}
+#endif
+
 bool setup() {
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000) || !mapWindow(gIntr, kIntr, 0x1000) || !mapWindow(gPdc, kPdc, 0x2000)) {
@@ -203,6 +213,7 @@ void buttonsThread(void *, wait_result_t) {
     // the power key wakes the display.
     bool physicalPowerDown = false;
     bool lockScreenPowerSleep = false;
+    bool powerKeyWakesDisplay = false;
     // Follow displayed rotation for the volume rocker (swapped at 180/270 deg where Vol+ sits left/below Vol-).
     // Latch swap state on fresh press so rotating while holding a key never flips it mid-press.
     bool volSwapped = false;
@@ -238,24 +249,29 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
             lockScreenPowerSleep = false;
+            powerKeyWakesDisplay = false;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!swallow) {
             if (physicalPowerPressed) {
-                const bool panelOff = &native_legacy_panel_off &&
-                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
-                if (!panelOff) {
+                if (displayAlreadyDark()) {
+                    powerKeyWakesDisplay = true;
+                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+                } else {
                     bool locked = false;
                     if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
                     else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
                     if (locked) lockScreenPowerSleep = true;
                 }
             }
-            if (lockScreenPowerSleep) mask &= ~kReportPower;
-            if (physicalPowerReleased && lockScreenPowerSleep) {
-                lockScreenPowerSleep = false;
-                if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+            if (lockScreenPowerSleep || powerKeyWakesDisplay) mask &= ~kReportPower;
+            if (physicalPowerReleased) {
+                if (lockScreenPowerSleep) {
+                    lockScreenPowerSleep = false;
+                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+                }
+                powerKeyWakesDisplay = false;
             }
         }
         const uint64_t nowAbs = mach_absolute_time();

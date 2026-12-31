@@ -45,6 +45,10 @@ on:
         description: "GitHub Actions run ID containing turnipmetal-a740-bundle artifact"
         type: string
         default: "52950627037"
+      apple_auth_run_id:
+        description: "Optional GitHub Actions run ID containing apple-auth-store-macos-16k artifact for TrustCache registration"
+        type: string
+        default: ""
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
@@ -217,6 +221,30 @@ jobs:
               echo "Applied adt-arm-io-vmapple.patch"
             fi
           fi
+      - name: apply driver upgrades and submodule patches
+        run: |
+          set -euo pipefail
+          if [ -d UniXNU/drivers/ArmCpu ]; then
+            git -C UniXNU/drivers/ArmCpu fetch -q --depth 16 origin main
+            git -C UniXNU/drivers/ArmCpu checkout -q eac4e926
+            echo "Checked out UniXNU/drivers/ArmCpu @ $(git -C UniXNU/drivers/ArmCpu rev-parse HEAD)"
+          fi
+          apply_sub_patch() {
+            local dir="$1"
+            local patch="$2"
+            if [ -f "$patch" ] && [ -d "$dir" ]; then
+              if git -C "$dir" apply --reverse --check "$patch" 2>/dev/null; then
+                echo "$(basename "$patch") already applied in $dir"
+              else
+                git -C "$dir" apply "$patch"
+                echo "Applied $(basename "$patch") to $dir"
+              fi
+            fi
+          }
+          PATCH_DIR="$(pwd)/device/patches/submodules"
+          apply_sub_patch device/drivers/QcomDwc3 "$PATCH_DIR/dwc3-pr6-dp-usb3-phy.patch"
+          apply_sub_patch device/drivers/QcaBluetooth "$PATCH_DIR/qbt-pr12-ble-kbd-fifo.patch"
+          apply_sub_patch device/drivers/ShengUfs "$PATCH_DIR/ufs-pr29-scsi-residual.patch"
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
@@ -268,6 +296,15 @@ jobs:
           python3 device/scripts/check-display-standby-host.py
           python3 device/scripts/check-qsh-als-host.py
           python3 device/scripts/check-gpu-dcvs-policy-host.py
+          if [ -f device/scripts/check-battery-host.py ]; then
+            python3 device/scripts/check-battery-host.py
+          fi
+          if [ -f device/drivers/QcomDwc3/tests/check_phy_mode.py ]; then
+            python3 device/drivers/QcomDwc3/tests/check_phy_mode.py
+          fi
+          if [ -f device/drivers/ShengUfs/tests/check_response_residual.py ]; then
+            python3 device/drivers/ShengUfs/tests/check_response_residual.py
+          fi
           git init -q UniXNU-sm8550-common
           git -C UniXNU-sm8550-common remote add origin https://github.com/UniXNU/UniXNU-sm8550-common.git
           git -C UniXNU-sm8550-common fetch -q --depth 1 origin e595ea04228e89752c1081a75bdcdbc513c473d9
@@ -494,6 +531,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
           TURNIP_RUN_ID: ${{ inputs.turnip_bundle_run_id }}
+          APPLE_AUTH_RUN_ID: ${{ inputs.apple_auth_run_id }}
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
         run: |
           python3 - <<'PY'
@@ -649,6 +687,43 @@ jobs:
                   'b6cc0575f0effdde21f9be54f79adeab14b3db3e',
               ])
 
+              auth_run_id = os.environ.get('APPLE_AUTH_RUN_ID', '').strip()
+              if auth_run_id:
+                  auth_art = t / 'auth_artifact'
+                  auth_art.mkdir()
+                  subprocess.run(
+                      ['gh', 'run', 'download', auth_run_id,
+                       '--repo', 'yudian0707-bot/UniXNU-sheng',
+                       '--name', 'apple-auth-store-macos-16k',
+                       '--dir', str(auth_art)],
+                      check=True,
+                  )
+                  manifest_files = list(auth_art.rglob('manifest.json'))
+                  if not manifest_files:
+                      raise SystemExit('manifest.json not found in apple-auth-store-macos-16k artifact')
+                  auth_root = manifest_files[0].parent
+                  auth_manifest = json.loads(manifest_files[0].read_text(encoding='utf-8'))
+                  for rel in (
+                      'lib/libunixnu_apple_auth_store.dylib',
+                      'bin/unixnu-anisetted',
+                      'bin/unixnu-sapd',
+                      'bin/unixnu-nacd',
+                  ):
+                      macho = auth_root / rel
+                      if not macho.is_file():
+                          raise SystemExit(f'Missing AppleAuthStore binary in artifact: {macho}')
+                      h = macho_cdhash(macho)
+                      proc = subprocess.run(['codesign', '-dvvv', str(macho)], capture_output=True, text=True, check=False)
+                      combined = (proc.stdout or '') + (proc.stderr or '')
+                      m = re.search(r'^CDHash=([0-9a-fA-F]{40})$', combined, re.MULTILINE)
+                      if m and m.group(1).lower() != h:
+                          raise SystemExit(f'CDHash mismatch for {macho}: codesign={m.group(1).lower()} parsed={h}')
+                      if h not in auth_manifest.get('cdhashes', []):
+                          raise SystemExit(f'CDHash {h} for {macho.name} missing from AppleAuthStore manifest.json')
+                      print(f'CDHash AppleAuthStore {macho.name}: {h}')
+                      cdhashes.append(h)
+
+              cdhashes = list(dict.fromkeys(cdhashes))
               subprocess.run(
                   [sys.executable, str(core / 'scripts/trust-append-module.py'),
                    str(trust_path), str(trust_out), *cdhashes],

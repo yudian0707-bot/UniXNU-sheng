@@ -27,3 +27,5 @@ sheng-psci-idle.patch
 sheng-cpu-sched-ccidx.patch
 sheng-tmp-dyld-initial-page-workaround.patch
 sheng-pac-unchecked-no-trap.patch
+sheng-apple-auth-store-inject.patch
+sheng-macos-rootfs-statfs-data-space.patch
