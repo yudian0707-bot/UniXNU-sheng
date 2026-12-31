@@ -44,7 +44,7 @@ on:
       turnip_bundle_run_id:
         description: "GitHub Actions run ID containing turnipmetal-a740-bundle artifact"
         type: string
-        default: "52950627037"
+        default: "52968007657"
       apple_auth_run_id:
         description: "Optional GitHub Actions run ID containing apple-auth-store-macos-16k artifact for TrustCache registration"
         type: string

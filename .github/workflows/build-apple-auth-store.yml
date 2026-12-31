@@ -26,7 +26,7 @@ on:
       auth_store_ref:
         description: "AppleAuthStore commit or branch (5dcd67fc main includes PR #12 4-piece suite)"
         required: false
-        default: "5dcd67fc32e9f7607b20f6fd8bb837550a88bc39"
+        default: "5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d"
         type: string
       pagesize:
         description: "Code-signature page size in bytes (16384 for 16K macOS 27.3)"
@@ -66,7 +66,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.auth_store_repo || 'UniXNU/AppleAuthStore' }}
-          ref: ${{ inputs.auth_store_ref || '5dcd67fc32e9f7607b20f6fd8bb837550a88bc39' }}
+          ref: ${{ inputs.auth_store_ref || '5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d' }}
           path: AppleAuthStore
 
       - name: Select Xcode 26.x
