@@ -7,6 +7,10 @@ name: build-apple-auth-store
 # alignment and macOS 27.3 process/GSA/SecPKCS12Import adaptations.
 
 on:
+  push:
+    branches: [feat/sheng-parity]
+    paths:
+      - .github/workflows/build-apple-auth-store.yml
   workflow_dispatch:
     inputs:
       runner:
